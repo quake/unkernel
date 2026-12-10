@@ -87,6 +87,10 @@
 		const t = ev.target;
 		if (t && t !== window && t.tagName) {
 			const url = t.src || t.href || "";
+			// Ignore third-party resources injected by a proxy/CDN or extension (e.g. Cloudflare beacon).
+			if (location.origin !== "null" && url) {
+				try { if (new URL(url, location.href).origin !== location.origin) return; } catch {}
+			}
 			// A failed script is fatal; a failed stylesheet only degrades the look.
 			KW.report("resource", "Failed to load " + (t.type === "module" ? "the page module " + url + " or a module it imports" : url),
 				"<" + t.tagName.toLowerCase() + "> load error (404, network or MIME type)", t.tagName === "SCRIPT");
