@@ -536,9 +536,11 @@ let once: Promise<PageSource> | undefined;
  * The base bundle and the images the page runs, with their URLs (`dev`: the
  * dev server's; once per process; see the top). It logs the choice.
  */
+const PAGE_BASE = (process.env.KW_BASE || "/").replace(/\/?$/, "/");
+
 export function pageSource(dev: boolean): Promise<PageSource> {
 	return (once ??= choose().then(withGl).then(withVk).then((s) => {
-		if (!s.remote) for (const d of s.distros) d.url = `/distros/${dev ? path.basename(d.file) : servedName(d)}`;
+		if (!s.remote) for (const d of s.distros) d.url = `${dev ? "/" : PAGE_BASE}distros/${dev ? path.basename(d.file) : servedName(d)}`;
 		if (dev) log(`${describe(s)} (${s.why})`);
 		else {
 			const line = "=".repeat(72);

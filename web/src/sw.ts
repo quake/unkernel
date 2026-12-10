@@ -5,8 +5,9 @@
 // and its build's files always come from the network (and the HTTP cache).
 // .agents/web.md, Guest preview, has the design.
 
-const SW_URL = "/vm-sw.js";
-const SCOPE = "/vm/";
+const BASE = import.meta.env.BASE_URL;
+const SW_URL = `${BASE}vm-sw.js`;
+const SCOPE = `${BASE}vm/`;
 /** The tab came back after this long: check for a new vm-sw.js again. */
 const RECHECK_MS = 3600_000;
 

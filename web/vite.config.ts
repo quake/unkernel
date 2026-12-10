@@ -155,7 +155,11 @@ function wlandPkgPlugin(dir: string): Plugin {
 	};
 }
 
+/** Optional sub-path base URL (e.g. KW_BASE=/unkernel/ for GitHub Pages). */
+const BASE = (process.env.KW_BASE || "/").replace(/\/?$/, "/");
+
 export default defineConfig({
+	base: BASE,
 	// Every interface, so a phone on the LAN can open http://<this-machine>:8080/.
 	server: {
 		host: true,
