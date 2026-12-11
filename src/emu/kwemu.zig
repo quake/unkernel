@@ -22,8 +22,8 @@ const std = @import("std");
 const core = @import("../cpu/core.zig");
 const c = @import("kw_h"); // include/kw_emu.h via translate-c
 
-pub const abi_version: u32 = 6;
-pub const cpu_size: usize = 9 << 20;
+pub const abi_version: u32 = 7;
+pub const cpu_size: usize = 32 << 20;
 
 pub const Event = extern struct {
     kind: u32 = 0,
@@ -131,17 +131,10 @@ const ppn_mask: u64 = (1 << 44) - 1;
 /// Block table: 4-way set associative (same 32768-block budget as 16384 x 2,
 /// cutting 3-way conflict thrashing that drops region members).
 pub const block_ways = 4;
-const nsets = 8192;
+const nsets = 32768;
 const nblocks = block_ways * nsets;
-/// Op arena (16 bytes per op, 6.45 MiB). With 128K ops, node's startup
-/// filled it every ~2M instructions (about 270 resets per `npx --version`,
-/// each freeing every compiled block); 384K ops cut npx by ~7%.
-/// Two parts: the nursery [0, Priv.nursery), where blocks are decoded, and
-/// the tenured part after it, where a block's ops are copied when it is
-/// compiled (`tenure`). A full nursery is reset without touching compiled
-/// code (`resetNursery`); the tenured part is a ring whose oldest blocks
-/// make room (their code is dropped).
-const nops = 448 * 1024 - dtlb_extra_ops - xfer_extra_ops;
+/// Op arena (16 bytes per op, ~20.8 MiB).
+const nops = 1344 * 1024 - dtlb_extra_ops - xfer_extra_ops;
 /// Ops given up for the JIT transfer cache (`jc.xfer_n` 16-byte entries + log + page filter)
 /// so `KW_CPU_SIZE` stays unchanged.
 const xfer_extra_ops = if (jc.enabled) jc.xfer_n + 64 else 0;
@@ -152,10 +145,9 @@ const dtlb_extra_ops = blk: {
     const extra: usize = 2 * (dtlb_n - 1024) * @sizeOf(Tlb) + @sizeOf(DLog) + @sizeOf(WRmap);
     break :blk (extra + 16 * 1024 - 1) / (16 * 1024) * 1024;
 };
-/// The tenured ring's size in ops (the nursery has the rest, 285K): it holds
-/// the compiled set of one run of a Bun-based program, and a smaller
-/// nursery made npm slower (a64/performance.md, Tenured ring).
-pub const ten_default = 128 * 1024;
+/// The tenured ring's size in ops (512K ops = 8 MiB, 4x larger to avoid
+/// evicting live compiled modules while the JIT pool still has room).
+pub const ten_default = 512 * 1024;
 /// Tenured ops are numbered on from Priv.nursery for good (Block.op; the
 /// ring position is that number modulo the ring's size, `opIndex`), so a
 /// number names one copy and a module's member check (jitcore.zig,

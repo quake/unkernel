@@ -72,9 +72,9 @@ const Block = kwemu.Block;
 pub const enabled = options.jit and builtin.cpu.arch == .wasm64;
 
 /// Table slots (stub functions) owned by kwemu.
-pub const npool = 1024;
+pub const npool = 2048;
 /// 2-way set-associative transfer cache for chained inter-module exits (`chainOut`).
-pub const xfer_sets = 1024;
+pub const xfer_sets = 2048;
 pub const xfer_ways = 2;
 pub const xfer_n = xfer_sets * xfer_ways;
 const xfer_log_cap = 256;
@@ -266,7 +266,7 @@ pub const State = if (enabled) extern struct {
     /// Per pool entry: block index + 1 of each region member (0: none).
     /// A member that was re-decoded since is dead: its `st` no longer
     /// names this entry, and the region's code never enters it again.
-    members: [npool][max_members]u16,
+    members: [npool][max_members]u32,
     /// Per pool entry: the low 16 bits of each member's `op` when it was
     /// compiled (its code is that decode; see `noteHot`).
     member_op: [npool][max_members]u16,
@@ -385,7 +385,7 @@ pub fn forgetHost(cpu: *Cpu) void {
     const st = &cpu.priv.jit;
     // Volatile stores: no memset import in the wasm object.
     const owner: *volatile [npool]u32 = &st.owner;
-    const members: *volatile [npool][max_members]u16 = &st.members;
+    const members: *volatile [npool][max_members]u32 = &st.members;
     for (0..npool) |i| {
         owner[i] = 0;
         for (0..max_members) |j| members[i][j] = 0;
@@ -598,7 +598,7 @@ pub fn evict(cpu: *Cpu, b: *Block) void {
 noinline fn dropMember(cpu: *Cpu, b: *Block, why: Why) void {
     dropXfer(cpu, b.pc);
     const i = b.jx.st & slot_mask;
-    const me: u16 = @intCast(blockIndex(cpu, b) + 1);
+    const me: u32 = blockIndex(cpu, b) + 1;
     b.jx.st = never;
     for (cpu.priv.jit.members[i]) |m| {
         if (m != 0 and m != me and slotOf(&cpu.priv.blocks[m - 1]) == i + 1) return;
@@ -2139,7 +2139,7 @@ pub fn Jit(comptime I: type) type {
         /// as a guest member (excluding self-loops so their own module stays hot).
         fn hotGuest(cpu: *Cpu, t: u64) ?u32 {
             const set = kwemu.blockSet(t);
-            for (cpu.priv.blocks[set..][0..2], set..) |*c, i| {
+            for (cpu.priv.blocks[set..][0..kwemu.block_ways], set..) |*c, i| {
                 if (c.pc != t) continue;
                 if (c.jx.st < compiled or !usable(cpu, c) or !current(cpu, c) or selfLoop(cpu, c)) return null;
                 return @intCast(i);
