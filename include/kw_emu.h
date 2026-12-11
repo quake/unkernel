@@ -81,7 +81,7 @@
 extern "C" {
 #endif
 
-#define KW_ABI_VERSION 6
+#define KW_ABI_VERSION 7
 
 /*
  * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -139,8 +139,13 @@ struct kw_event {
 /*
  * Bytes the kernel must reserve for a struct kw_cpu (8-byte aligned): TLBs,
  * the decoded-block cache and its op arena, JIT bookkeeping.
+ * KW_CPU_SIZE (9 MiB) is the minimum; callers with enough RAM may reserve
+ * KW_CPU_SIZE_MID (16 MiB) or KW_CPU_SIZE_LARGE (32 MiB) and initialise it
+ * with kw_cpu_init_sized(cpu, size) for larger block/op/JIT caches.
  */
-#define KW_CPU_SIZE (9 * 1024 * 1024)
+#define KW_CPU_SIZE       (9 * 1024 * 1024)
+#define KW_CPU_SIZE_MID   (16 * 1024 * 1024)
+#define KW_CPU_SIZE_LARGE (32 * 1024 * 1024)
 
 /*
  * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes
@@ -159,8 +164,14 @@ struct kw_cpu {
 	uint32_t flush_all;            /* set by other CPUs, cleared by kwemu */
 };
 
-/* Zero and initialise the whole KW_CPU_SIZE block. */
+/* Zero and initialise a KW_CPU_SIZE (9 MiB) struct kw_cpu block. */
 void kw_cpu_init(struct kw_cpu *cpu);
+/*
+ * Zero and initialise a struct kw_cpu block of `size` bytes (at least
+ * KW_CPU_SIZE). Scales the block table, op arena, tenured ring and JIT slot
+ * pool cap to the given size.
+ */
+void kw_cpu_init_sized(struct kw_cpu *cpu, uint64_t size);
 
 /*
  * Run guest code from regs until an event. Returns enum kw_event_kind and

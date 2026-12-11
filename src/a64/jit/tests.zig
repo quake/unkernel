@@ -556,8 +556,8 @@ test "a64 jit: a block decoded again after a nursery reset goes on counting" {
     // The first chain page (one block) ran 5 times, each pass decoded anew
     // after a reset: 5 passes charged in all, not just the last pass.
     const pc: u64 = 0x40000;
-    const set = kwemu.blockSet(pc);
-    const blk = for (m.cpu.priv.blocks[set..][0..kwemu.block_ways]) |*x| {
+    const set = m.cpu.blockSetOf(pc);
+    const blk = for (m.cpu.blockPtr()[set..][0..kwemu.block_ways]) |*x| {
         if (x.pc == pc) break x;
     } else return error.TestUnexpectedResult;
     try t.expectEqual(@as(u32, 1000 - 5 * (chain_adds + 1)), blk.jx.st);
@@ -992,4 +992,24 @@ test "a64 jit: checkedEntry stop must not inherit previous member's pending AES 
     try t.expectEqual(@as(u32, mach.EV_BUDGET), m.run(2));
     try t.expectEqual(@as(u64, 0x20000), m.regs.pc);
     try t.expectEqual(sentinel, m.regs.v[0]);
+}
+
+test "a64 jit: kw_cpu_init_sized scales block table, tenured ring and pool cap" {
+    if (!jc.enabled) return error.SkipZigTest;
+    const sizes = [_]struct { bytes: usize, nblocks: u64, ten_mask: u64, pool_cap: u32 }{
+        .{ .bytes = kwemu.cpu_size, .nblocks = 32768, .ten_mask = 128 * 1024 - 1, .pool_cap = 1024 },
+        .{ .bytes = kwemu.cpu_size_mid, .nblocks = 65536, .ten_mask = 256 * 1024 - 1, .pool_cap = 2048 },
+        .{ .bytes = kwemu.cpu_size_large, .nblocks = 131072, .ten_mask = 512 * 1024 - 1, .pool_cap = 2048 },
+    };
+    for (sizes) |cfg| {
+        const buf = try t.allocator.alignedAlloc(u8, .fromByteUnits(8), cfg.bytes);
+        defer t.allocator.free(buf);
+        const cpu: *kwemu.Cpu = @ptrCast(buf.ptr);
+        @import("../run.zig").cpuInitSized(cpu, cfg.bytes);
+        defer cpu.resetCache();
+        try t.expectEqual(cfg.nblocks, cpu.priv.nblocks);
+        try t.expectEqual(cfg.ten_mask, cpu.priv.ten_mask);
+        try t.expectEqual(cfg.pool_cap, cpu.priv.jit.pool_cap);
+        try t.expect(cpu.priv.nursery >= 200 * 1024);
+    }
 }

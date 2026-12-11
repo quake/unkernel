@@ -109,7 +109,11 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
 }
 
 pub fn cpuInit(cpu: *Cpu) void {
-    kwemu.cpuInit(cpu);
+    cpuInitSized(cpu, kwemu.cpu_size);
+}
+
+pub fn cpuInitSized(cpu: *Cpu, size: u64) void {
+    kwemu.cpuInitSized(cpu, size);
     cpu.priv.a64.isa = c.implemented;
     tier.epochInit(cpu);
 }
@@ -126,6 +130,7 @@ pub fn setIsa(cpu: *Cpu, isa: u64) u64 {
 /// link against the native archive without duplicate symbols).
 pub fn exportAbi() void {
     @export(&kw_cpu_init, .{ .name = "kw_cpu_init" });
+    @export(&kw_cpu_init_sized, .{ .name = "kw_cpu_init_sized" });
     @export(&kw_run, .{ .name = "kw_run" });
     @export(&kw_set_pgd, .{ .name = "kw_set_pgd" });
     @export(&kw_flush_tlb_all, .{ .name = "kw_flush_tlb_all" });
@@ -168,6 +173,9 @@ fn kw_debug_stats(cpu: *Cpu, out: *kwemu.Stats) callconv(.c) void {
 
 fn kw_cpu_init(cpu: *Cpu) callconv(.c) void {
     cpuInit(cpu);
+}
+fn kw_cpu_init_sized(cpu: *Cpu, size: u64) callconv(.c) void {
+    cpuInitSized(cpu, size);
 }
 fn kw_run(cpu: *Cpu, regs: *Regs) callconv(.c) u32 {
     return run(cpu, regs);

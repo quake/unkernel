@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: quake <quake.wang@gmail.com>
+Date: Fri, 11 Dec 2026 14:03:00 +0900
+Subject: [PATCH] wasm: allocate kw_cpu dynamically by RAM and CPU count (ABI 7)
+
+Replace the static 9 MiB kw_cpu_storage BSS array with memblock allocation
+in kw_cpu_alloc(), selecting 9 / 16 / 32 MiB per CPU based on available
+guest RAM and CPU count, and initialise each CPU via kw_cpu_init_sized().
+
+- < 384 MiB (or < 256 MiB/CPU): 9 MiB (KW_CPU_SIZE)
+- >= 384 MiB and >= 256 MiB/CPU: 16 MiB (KW_CPU_SIZE_MID)
+- >= 768 MiB and >= 512 MiB/CPU: 32 MiB (KW_CPU_SIZE_LARGE)
+
+Also shrinks static kernel BSS from ~9.5 MiB down to ~324 KiB.
+---
+diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
+index 78f968401..16a455925 100644
+--- a/arch/wasm/include/asm/kw_emu.h
++++ b/arch/wasm/include/asm/kw_emu.h
+@@ -81,7 +81,7 @@
+ extern "C" {
+ #endif
+ 
+-#define KW_ABI_VERSION 6
++#define KW_ABI_VERSION 7
+ 
+ /*
+  * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
+@@ -139,8 +139,13 @@ struct kw_event {
+ /*
+  * Bytes the kernel must reserve for a struct kw_cpu (8-byte aligned): TLBs,
+  * the decoded-block cache and its op arena, JIT bookkeeping.
++ * KW_CPU_SIZE (9 MiB) is the minimum; callers with enough RAM may reserve
++ * KW_CPU_SIZE_MID (16 MiB) or KW_CPU_SIZE_LARGE (32 MiB) and initialise it
++ * with kw_cpu_init_sized(cpu, size) for larger block/op/JIT caches.
+  */
+-#define KW_CPU_SIZE (9 * 1024 * 1024)
++#define KW_CPU_SIZE       (9 * 1024 * 1024)
++#define KW_CPU_SIZE_MID   (16 * 1024 * 1024)
++#define KW_CPU_SIZE_LARGE (32 * 1024 * 1024)
+ 
+ /*
+  * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes
+@@ -159,8 +164,14 @@ struct kw_cpu {
+ 	uint32_t flush_all;            /* set by other CPUs, cleared by kwemu */
+ };
+ 
+-/* Zero and initialise the whole KW_CPU_SIZE block. */
++/* Zero and initialise a KW_CPU_SIZE (9 MiB) struct kw_cpu block. */
+ void kw_cpu_init(struct kw_cpu *cpu);
++/*
++ * Zero and initialise a struct kw_cpu block of `size` bytes (at least
++ * KW_CPU_SIZE). Scales the block table, op arena, tenured ring and JIT slot
++ * pool cap to the given size.
++ */
++void kw_cpu_init_sized(struct kw_cpu *cpu, uint64_t size);
+ 
+ /*
+  * Run guest code from regs until an event. Returns enum kw_event_kind and
+diff --git a/arch/wasm/include/asm/kwcpu.h b/arch/wasm/include/asm/kwcpu.h
+index f245df77c..a1672260c 100644
+--- a/arch/wasm/include/asm/kwcpu.h
++++ b/arch/wasm/include/asm/kwcpu.h
+@@ -11,13 +11,16 @@
+ #include <asm/kw_emu.h>
+ 
+ #ifdef CONFIG_SMP
+-/* CPU 0's is static (tlb.c); the others' come from memblock (setup.c). */
++/* Allocated from memblock in kw_cpu_alloc() / kw_smp_init_cpus(). */
+ extern struct kw_cpu *kw_cpus[NR_CPUS];
+ #define wasm_kw_cpu (kw_cpus[raw_smp_processor_id()])
+ /* A secondary CPU sets up its kwemu (tlb.c). */
+ void kw_cpu_start(void);
+ #else
+-extern struct kw_cpu *const wasm_kw_cpu;
++extern struct kw_cpu *wasm_kw_cpu;
+ #endif
+ 
++extern u64 kw_cpu_bytes;
++void kw_cpu_alloc(void);
++
+ #endif /* _ASM_WASM_KWCPU_H */
+diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
+index f47a82dfb..95b9d56b9 100644
+--- a/arch/wasm/kernel/kwemu_stub.c
++++ b/arch/wasm/kernel/kwemu_stub.c
+@@ -10,6 +10,11 @@ void kw_cpu_init(struct kw_cpu *cpu)
+ 	memset(cpu, 0, KW_CPU_SIZE);
+ }
+ 
++void kw_cpu_init_sized(struct kw_cpu *cpu, uint64_t size)
++{
++	memset(cpu, 0, size);
++}
++
+ uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs)
+ {
+ 	cpu->ev.kind = KW_EV_ILLEGAL;
+diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
+index 6b58421e0..bb5ab5823 100644
+--- a/arch/wasm/kernel/setup.c
++++ b/arch/wasm/kernel/setup.c
+@@ -6,6 +6,7 @@
+ #include <linux/module.h>
+ #include <linux/mm.h>
+ #include <linux/sched/task.h>
++#include <asm/kwcpu.h>
+ #include <asm/processor.h>
+ #include <asm/random.h>
+ #include <asm/sections.h>
+@@ -66,5 +67,6 @@ void __init setup_arch(char **cmdline_p)
+ 
+ 	paging_init();
+ 	setup_boot_rng();
++	kw_cpu_alloc();
+ 	kw_smp_init_cpus();
+ }
+diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+index 1f8ba7268..df7905c93 100644
+--- a/arch/wasm/kernel/smp.c
++++ b/arch/wasm/kernel/smp.c
+@@ -143,8 +143,8 @@ void __init kw_smp_init_cpus(void)
+ 	int n = min_t(int, wasm_cpu_count(), nr_cpu_ids), cpu;
+ 
+ 	for (cpu = 1; cpu < n; cpu++) {
+-		/* kwemu's state (KW_CPU_SIZE, 9 MiB) for each further CPU. */
+-		kw_cpus[cpu] = memblock_alloc_raw(KW_CPU_SIZE, SMP_CACHE_BYTES);
++		/* kwemu's state (kw_cpu_bytes) for each further CPU. */
++		kw_cpus[cpu] = memblock_alloc_raw(kw_cpu_bytes, SMP_CACHE_BYTES);
+ 		if (!kw_cpus[cpu]) {
+ 			pr_warn("smp: no memory for CPU%d's kwemu state\n", cpu);
+ 			break;
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+index cc1b8b876..895c60b9e 100644
+--- a/arch/wasm/mm/tlb.c
++++ b/arch/wasm/mm/tlb.c
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include <linux/init.h>
++#include <linux/memblock.h>
+ #include <linux/mm.h>
+ #include <linux/sched.h>
+ #include <linux/smp.h>
+@@ -28,21 +29,57 @@
+ #include <asm/tlbflush.h>
+ #include <asm/wasm.h>
+ 
+-static u64 kw_cpu_storage[KW_CPU_SIZE / sizeof(u64)] __aligned(64);
++u64 kw_cpu_bytes = KW_CPU_SIZE;
+ 
+ #ifdef CONFIG_SMP
+-struct kw_cpu *kw_cpus[NR_CPUS] = { (struct kw_cpu *)kw_cpu_storage };
++struct kw_cpu *kw_cpus[NR_CPUS];
+ 
+ /* The mm whose page table this CPU's kwemu walks. */
+ static DEFINE_PER_CPU(struct mm_struct *, kw_loaded_mm_pcpu);
+ #define kw_loaded_mm (*this_cpu_ptr(&kw_loaded_mm_pcpu))
+ #else
+-struct kw_cpu *const wasm_kw_cpu = (struct kw_cpu *)kw_cpu_storage;
++struct kw_cpu *wasm_kw_cpu;
+ 
+ /* The mm whose page table the emulator currently walks. */
+ static struct mm_struct *kw_loaded_mm;
+ #endif
+ 
++/*
++ * Pick and allocate CPU 0's kw_cpu state from memblock according to available
++ * RAM and CPU count: 32 MiB on >=768 MiB VMs (>=512 MiB/CPU), 16 MiB on
++ * >=384 MiB (>=256 MiB/CPU), else the 9 MiB minimum.
++ */
++void __init kw_cpu_alloc(void)
++{
++	u64 total_mib = memblock_phys_mem_size() >> 20;
++	unsigned int ncpus = 1;
++
++#ifdef CONFIG_SMP
++	ncpus = min_t(unsigned int, max_t(unsigned int, wasm_cpu_count(), 1), nr_cpu_ids);
++#endif
++	if (total_mib >= 768 && total_mib / ncpus >= 512)
++		kw_cpu_bytes = KW_CPU_SIZE_LARGE;
++	else if (total_mib >= 384 && total_mib / ncpus >= 256)
++		kw_cpu_bytes = KW_CPU_SIZE_MID;
++	else
++		kw_cpu_bytes = KW_CPU_SIZE;
++
++#ifdef CONFIG_SMP
++	kw_cpus[0] = memblock_alloc_raw(kw_cpu_bytes, SMP_CACHE_BYTES);
++	if (!kw_cpus[0])
++		panic("kwemu: failed to allocate %llu-byte CPU0 state",
++		      (unsigned long long)kw_cpu_bytes);
++#else
++	wasm_kw_cpu = memblock_alloc_raw(kw_cpu_bytes, SMP_CACHE_BYTES);
++	if (!wasm_kw_cpu)
++		panic("kwemu: failed to allocate %llu-byte CPU state",
++		      (unsigned long long)kw_cpu_bytes);
++#endif
++	pr_info("kwemu: %llu MiB CPU cache (%llu MiB RAM, %u CPU%s)\n",
++		(unsigned long long)(kw_cpu_bytes >> 20),
++		(unsigned long long)total_mib, ncpus, ncpus == 1 ? "" : "s");
++}
++
+ static int __init kw_cpu_setup(void)
+ {
+ 	struct kw_cpu *cpu = wasm_kw_cpu;
+@@ -50,7 +87,7 @@ static int __init kw_cpu_setup(void)
+ 	if (kw_abi_version() != KW_ABI_VERSION)
+ 		panic("kwemu ABI version %u, kernel expects %u",
+ 		      kw_abi_version(), KW_ABI_VERSION);
+-	kw_cpu_init(cpu);
++	kw_cpu_init_sized(cpu, kw_cpu_bytes);
+ 	kw_isa_init(cpu);
+ 	cpu->phys_base = 0;
+ 	cpu->irq_pending = &wasm_host_irqs;
+@@ -66,7 +103,7 @@ void kw_cpu_start(void)
+ {
+ 	struct kw_cpu *cpu = wasm_kw_cpu;
+ 
+-	kw_cpu_init(cpu);
++	kw_cpu_init_sized(cpu, kw_cpu_bytes);
+ 	kw_set_isa(cpu, kw_isa_enabled());
+ 	cpu->phys_base = 0;
+ 	cpu->irq_pending = kw_irq_word_of(smp_processor_id());

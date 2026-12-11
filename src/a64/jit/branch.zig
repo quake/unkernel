@@ -765,7 +765,7 @@ const guest_loop: Loop = .{ .p0 = &(.{ movz(3, 3), encCbz(true, false, 9, 0x1000
 fn guestAt(m: *Machine, pc: u64) bool {
     if (!jc.enabled) return false;
     const st = &m.cpu.priv.jit;
-    for (&m.cpu.priv.blocks, 0..) |*b, i| {
+    for (m.cpu.blockSlice(), 0..) |*b, i| {
         if (b.pc != pc or b.jx.st < jc.compiled) continue;
         const home = b.jx.st & 0xffff;
         for (st.owner, st.members, 0..) |o, ms, s| {
