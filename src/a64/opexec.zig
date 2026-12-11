@@ -70,25 +70,24 @@ inline fn nzcvPtr(x: [*]u64) *u32 {
 inline fn all(v: u64) u64 {
     return 0 -% v;
 }
-inline fn condTaken(x: [*]u64, mask: u64) bool {
-    return (mask >> @intCast(nzcvPtr(x).* >> 28)) & 1 != 0;
+inline fn condTakenNz(nz4: u32, mask: u64) bool {
+    return (mask >> @intCast(nz4)) & 1 != 0;
 }
 
-/// Result and NZCV of a + b + cin (cin 0 or 1) on 64-bit operands; a 32-bit
-/// operation passes its operands shifted left by 32, which gives the same
-/// flags, and its result is r >> 32.
-inline fn addFlags(a: u64, b: u64, cin: u64) struct { r: u64, f: u32 } {
+/// Result and 4-bit NZCV (bits 3..0) of a + b + cin (cin 0 or 1) on 64-bit
+/// operands; a 32-bit operation passes its operands shifted left by 32.
+inline fn addFlags4(a: u64, b: u64, cin: u64) struct { r: u64, f: u32 } {
     const s1 = a +% b;
     const r = s1 +% cin;
     const cy: u64 = @intFromBool(s1 < a) | @intFromBool(r < s1);
     const n = r >> 63;
     const z: u64 = @intFromBool(r == 0);
     const v = ((a ^ r) & (b ^ r)) >> 63;
-    return .{ .r = r, .f = @truncate((n << 31) | (z << 30) | (cy << 29) | (v << 28)) };
+    return .{ .r = r, .f = @truncate((n << 3) | (z << 2) | (cy << 1) | v) };
 }
-/// NZ of a logical result shifted left by 0 or 32 (C = V = 0).
-inline fn logicFlags(r: u64) u32 {
-    return @truncate(((r >> 63) << 31) | (@as(u64, @intFromBool(r == 0)) << 30));
+/// 4-bit NZ of a logical result shifted left by 0 or 32 (C = V = 0).
+inline fn logicFlags4(r: u64) u32 {
+    return @truncate(((r >> 63) << 3) | (@as(u64, @intFromBool(r == 0)) << 2));
 }
 /// Operand 2: ((v << s1) >>a s2) & mask.
 inline fn op2(v: u64, s1: u6, s2: u6, mask: u64) u64 {
@@ -309,9 +308,10 @@ noinline fn rev1(x: [*]u64, w: u64) void {
     };
 }
 
-/// Execute op `o` (kind `h`, comptime; `w` its first 8 bytes). `end_pc`: the
-/// block's fall-through.
-pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64) Next {
+/// Execute a hot op `o` (kind `h`, comptime; `w` its first 8 bytes) using the
+/// local 4-bit NZCV cache `nz4`. Cold/heavy ops are handled out-of-line by
+/// `doColdOp` so their register pressure does not spill hot loop locals.
+inline fn doHotOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64, nz4: *u32) Next {
     const imm = o[0].imm;
     switch (h) {
         .nop => return .cont,
@@ -334,8 +334,8 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
         },
         .adds_i => {
             const cw = sh(w, 4);
-            const r = addFlags(slot(x, w, 2).* << cw, imm, fld(w, 5));
-            nzcvPtr(x).* = r.f;
+            const r = addFlags4(slot(x, w, 2).* << cw, imm, fld(w, 5));
+            nz4.* = r.f;
             slot(x, w, 1).* = (r.r >> cw) & all(fld(w, 6));
             return .cont;
         },
@@ -347,7 +347,7 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
         },
         .ands_i => {
             const r = slot(x, w, 2).* & imm;
-            nzcvPtr(x).* = logicFlags(r << sh(w, 4));
+            nz4.* = logicFlags4(r << sh(w, 4));
             slot(x, w, 1).* = r & all(fld(w, 6));
             return .cont;
         },
@@ -361,8 +361,8 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
             const g = fld(w, 7);
             const cw: u6 = @intCast((g & 8) << 2);
             const b = (op2(slot(x, w, 3).*, sh(w, 4), sh(w, 5), imm) << cw) ^ all(g & 1);
-            const r = addFlags(slot(x, w, 2).* << cw, b, g & 1);
-            nzcvPtr(x).* = r.f;
+            const r = addFlags4(slot(x, w, 2).* << cw, b, g & 1);
+            nz4.* = r.f;
             slot(x, w, 1).* = (r.r >> cw) & all((g >> 1) & 1);
             return .cont;
         },
@@ -375,8 +375,8 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
         .adds_rr => {
             const g = fld(w, 7);
             const cw: u6 = @intCast((g & 8) << 2);
-            const r = addFlags(slot(x, w, 2).* << cw, (slot(x, w, 3).* << cw) ^ all(g & 1), g & 1);
-            nzcvPtr(x).* = r.f;
+            const r = addFlags4(slot(x, w, 2).* << cw, (slot(x, w, 3).* << cw) ^ all(g & 1), g & 1);
+            nz4.* = r.f;
             slot(x, w, 1).* = (r.r >> cw) & all((g >> 1) & 1);
             return .cont;
         },
@@ -387,22 +387,12 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
             slot(x, w, 1).* = (((a & b) & all(g & 1)) | ((a ^ b) & all((g >> 1) & 1))) & (ones >> @intCast((g & 8) << 2));
             return .cont;
         },
-        .logic_ror => {
-            const g = fld(w, 7);
-            const cw: u6 = @intCast((g & 8) << 2);
-            const m = ones >> cw;
-            const v = slot(x, w, 3).*;
-            const b = std.math.rotr(u64, (v & m) | ((v << cw) & ~m), sh(w, 4)) ^ all((g >> 2) & 1);
-            const a = slot(x, w, 2).*;
-            slot(x, w, 1).* = (((a & b) & all(g & 1)) | ((a ^ b) & all((g >> 1) & 1))) & m;
-            return .cont;
-        },
         .ands_r => {
             const g = fld(w, 7);
             const cw: u6 = @intCast((g & 8) << 2);
             const b = op2(slot(x, w, 3).*, sh(w, 4), sh(w, 5), imm) ^ all((g >> 2) & 1);
             const r = (slot(x, w, 2).* & b) << cw;
-            nzcvPtr(x).* = logicFlags(r);
+            nz4.* = logicFlags4(r);
             slot(x, w, 1).* = (r >> cw) & all((g >> 1) & 1);
             return .cont;
         },
@@ -413,6 +403,139 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
         .sbfm => {
             const t: i64 = @bitCast(slot(x, w, 2).* << sh(w, 4));
             slot(x, w, 1).* = (@as(u64, @bitCast(t >> sh(w, 5))) << sh(w, 6)) & (ones >> sh(w, 7));
+            return .cont;
+        },
+        .csel => {
+            const r = if (condTakenNz(nz4.*, imm)) slot(x, w, 2).* else (slot(x, w, 3).* ^ all((imm >> 17) & 1)) +% ((imm >> 16) & 1);
+            slot(x, w, 1).* = r & (ones >> @intCast(((imm >> 18) & 1) << 5));
+            return .cont;
+        },
+        .madd => {
+            const sub = fld(w, 5);
+            const p = (slot(x, w, 2).* *% slot(x, w, 3).*) ^ all(sub);
+            slot(x, w, 1).* = (slot(x, w, 4).* +% p +% sub) & (ones >> sh(w, 6));
+            return .cont;
+        },
+        .ldr8_i, .ldr16_i, .ldr32_i, .ldr64_i => {
+            const v = ld(Width(h), cpu, slot(x, w, 2).* +% imm) orelse return .fault;
+            slot(x, w, 1).* = if (h == .ldr64_i) v else ext(v, w);
+            return .cont;
+        },
+        .ldr32_w, .ldr64_w => {
+            const b = slot(x, w, 2);
+            const base = b.*;
+            const v = ld(Width(h), cpu, base +% (imm & all(fld(w, 6)))) orelse return .fault;
+            b.* = base +% imm;
+            slot(x, w, 1).* = if (h == .ldr64_w) v else ext(v, w);
+            return .cont;
+        },
+        .ldr32_r, .ldr64_r => {
+            const va = slot(x, w, 2).* +% op2(slot(x, w, 3).*, sh(w, 5), sh(w, 6), imm);
+            const v = ld(Width(h), cpu, va) orelse return .fault;
+            slot(x, w, 1).* = if (h == .ldr64_r) v else ext(v, w);
+            return .cont;
+        },
+        .str8_i, .str16_i, .str32_i, .str64_i => {
+            return stored(st(Width(h), cpu, slot(x, w, 2).* +% imm, @truncate(slot(x, w, 1).*)));
+        },
+        .str32_w, .str64_w => {
+            const b = slot(x, w, 2);
+            const base = b.*;
+            const r = st(Width(h), cpu, base +% (imm & all(fld(w, 6))), @truncate(slot(x, w, 1).*));
+            if (r == st_fault) return .fault;
+            b.* = base +% imm;
+            return stored(r);
+        },
+        .str32_r, .str64_r => {
+            const va = slot(x, w, 2).* +% op2(slot(x, w, 3).*, sh(w, 5), sh(w, 6), imm);
+            return stored(st(Width(h), cpu, va, @truncate(slot(x, w, 1).*)));
+        },
+        .ldp64, .ldp64_w => {
+            const wb = h == .ldp64_w;
+            const b = slot(x, w, 2);
+            const base = b.*;
+            const va = if (wb) base +% (imm & all(fld(w, 5))) else base +% imm;
+            const v = ld2(u64, cpu, va) orelse return .fault;
+            if (wb) b.* = base +% imm;
+            slot(x, w, 1).* = v.a;
+            slot(x, w, 3).* = v.b;
+            return .cont;
+        },
+        .stp64, .stp64_w => {
+            const wb = h == .stp64_w;
+            const b = slot(x, w, 2);
+            const base = b.*;
+            const va = if (wb) base +% (imm & all(fld(w, 5))) else base +% imm;
+            const r = stN(u64, 2, cpu, va, slot(x, w, 1).*, slot(x, w, 3).*, 0, 0);
+            if (r == st_fault) return .fault;
+            if (wb) b.* = base +% imm;
+            return stored(r);
+        },
+        .bcond_x, .cbz_x, .tbz_x, .bcond, .cbz, .tbz => {
+            const taken = switch (h) {
+                .bcond, .bcond_x => condTakenNz(nz4.*, w >> 32),
+                .cbz, .cbz_x => ((slot(x, w, 1).* & (ones >> sh(w, 5))) == 0) != (fld(w, 4) != 0),
+                .tbz, .tbz_x => (slot(x, w, 1).* >> sh(w, 4)) & 1 == fld(w, 5),
+                else => comptime unreachable,
+            };
+            switch (h) {
+                .bcond, .cbz, .tbz => {
+                    x[ops.zr] = if (taken) imm else end_pc;
+                    return .done;
+                },
+                else => {
+                    if (!taken) return .cont;
+                    x[ops.zr] = imm;
+                    return .side;
+                },
+            }
+        },
+        .b_f => return .cont,
+        .bl_f => {
+            x[30] = (imm & ~@as(u64, 0xfff)) +% ((w >> 32) & 0xffff);
+            return .cont;
+        },
+        .b => {
+            x[ops.zr] = imm;
+            return .done;
+        },
+        .bl => {
+            x[30] = end_pc;
+            x[ops.zr] = imm;
+            return .done;
+        },
+        .br => {
+            x[ops.zr] = slot(x, w, 2).*;
+            return .done;
+        },
+        .blr => {
+            const t = slot(x, w, 2).*;
+            x[30] = end_pc;
+            x[ops.zr] = t;
+            return .done;
+        },
+        .goto => {
+            x[ops.zr] = imm;
+            return .done;
+        },
+        else => comptime unreachable,
+    }
+}
+
+/// Out-of-line cold/heavy op handlers (128-bit Q loads/stores, 32-bit pairs,
+/// narrow writeback/register mem, div/mulh/bitfield/ccmp/adc/generic). Kept
+/// out-of-line so V8 TurboFan does not spill hot loop locals across `runOps`.
+noinline fn doColdOp(h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu) Next {
+    const imm = o[0].imm;
+    switch (h) {
+        .logic_ror => {
+            const g = fld(w, 7);
+            const cw: u6 = @intCast((g & 8) << 2);
+            const m = ones >> cw;
+            const v = slot(x, w, 3).*;
+            const b = std.math.rotr(u64, (v & m) | ((v << cw) & ~m), sh(w, 4)) ^ all((g >> 2) & 1);
+            const a = slot(x, w, 2).*;
+            slot(x, w, 1).* = (((a & b) & all(g & 1)) | ((a ^ b) & all((g >> 1) & 1))) & m;
             return .cont;
         },
         .bfm => {
@@ -443,27 +566,17 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
                     const t = (a & m) | ((a << cw) & ~m);
                     break :blk std.math.rotr(u64, t, s) & m;
                 },
-                else => comptime unreachable,
+                else => unreachable,
             };
-            return .cont;
-        },
-        .csel => {
-            const r = if (condTaken(x, imm)) slot(x, w, 2).* else (slot(x, w, 3).* ^ all((imm >> 17) & 1)) +% ((imm >> 16) & 1);
-            slot(x, w, 1).* = r & (ones >> @intCast(((imm >> 18) & 1) << 5));
             return .cont;
         },
         .ccmp => {
             const cw = sh(w, 4);
             const sub = (imm >> 20) & 1;
             const b = ((slot(x, w, 3).* +% (imm >> 24)) << cw) ^ all(sub);
-            const f = addFlags(slot(x, w, 2).* << cw, b, sub).f;
-            nzcvPtr(x).* = if (condTaken(x, imm)) f else @as(u32, @truncate((imm >> 16) & 15)) << 28;
-            return .cont;
-        },
-        .madd => {
-            const sub = fld(w, 5);
-            const p = (slot(x, w, 2).* *% slot(x, w, 3).*) ^ all(sub);
-            slot(x, w, 1).* = (slot(x, w, 4).* +% p +% sub) & (ones >> sh(w, 6));
+            const f = addFlags4(slot(x, w, 2).* << cw, b, sub).f;
+            const cur = nzcvPtr(x).* >> 28;
+            nzcvPtr(x).* = (if (condTakenNz(cur, imm)) f else @as(u32, @truncate((imm >> 16) & 15))) << 28;
             return .cont;
         },
         .maddl => {
@@ -489,72 +602,58 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
             return .cont;
         },
         .sdiv => {
-            // W operands are the low halves (dp_reg.sdiv tests the divisor
-            // for 0 before it narrows it).
             const m = ones >> sh(w, 4);
             slot(x, w, 1).* = sdiv(sh(w, 4) == 0, slot(x, w, 2).* & m, slot(x, w, 3).* & m);
             return .cont;
         },
-        .ldr8_i, .ldr16_i, .ldr32_i, .ldr64_i => {
-            const v = ld(Width(h), cpu, slot(x, w, 2).* +% imm) orelse return .fault;
-            slot(x, w, 1).* = if (h == .ldr64_i) v else ext(v, w);
-            return .cont;
-        },
-        .ldr8_w, .ldr16_w, .ldr32_w, .ldr64_w => {
+        .ldr8_w, .ldr16_w => {
             const b = slot(x, w, 2);
             const base = b.*;
-            const v = ld(Width(h), cpu, base +% (imm & all(fld(w, 6)))) orelse return .fault;
+            const va = base +% (imm & all(fld(w, 6)));
+            const v: u64 = if (h == .ldr8_w) (ld(u8, cpu, va) orelse return .fault) else (ld(u16, cpu, va) orelse return .fault);
             b.* = base +% imm;
-            slot(x, w, 1).* = if (h == .ldr64_w) v else ext(v, w);
+            slot(x, w, 1).* = ext(v, w);
             return .cont;
         },
-        .ldr8_r, .ldr16_r, .ldr32_r, .ldr64_r => {
+        .ldr8_r, .ldr16_r => {
             const va = slot(x, w, 2).* +% op2(slot(x, w, 3).*, sh(w, 5), sh(w, 6), imm);
-            const v = ld(Width(h), cpu, va) orelse return .fault;
-            slot(x, w, 1).* = if (h == .ldr64_r) v else ext(v, w);
+            const v: u64 = if (h == .ldr8_r) (ld(u8, cpu, va) orelse return .fault) else (ld(u16, cpu, va) orelse return .fault);
+            slot(x, w, 1).* = ext(v, w);
             return .cont;
         },
-        .str8_i, .str16_i, .str32_i, .str64_i => {
-            return stored(st(Width(h), cpu, slot(x, w, 2).* +% imm, @truncate(slot(x, w, 1).*)));
-        },
-        .str8_w, .str16_w, .str32_w, .str64_w => {
+        .str8_w, .str16_w => {
             const b = slot(x, w, 2);
             const base = b.*;
-            const r = st(Width(h), cpu, base +% (imm & all(fld(w, 6))), @truncate(slot(x, w, 1).*));
+            const va = base +% (imm & all(fld(w, 6)));
+            const v = slot(x, w, 1).*;
+            const r = if (h == .str8_w) st(u8, cpu, va, @truncate(v)) else st(u16, cpu, va, @truncate(v));
             if (r == st_fault) return .fault;
             b.* = base +% imm;
             return stored(r);
         },
-        .str8_r, .str16_r, .str32_r, .str64_r => {
+        .str8_r, .str16_r => {
             const va = slot(x, w, 2).* +% op2(slot(x, w, 3).*, sh(w, 5), sh(w, 6), imm);
-            return stored(st(Width(h), cpu, va, @truncate(slot(x, w, 1).*)));
+            const v = slot(x, w, 1).*;
+            return stored(if (h == .str8_r) st(u8, cpu, va, @truncate(v)) else st(u16, cpu, va, @truncate(v)));
         },
-        .ldp32, .ldp64, .ldp32_w, .ldp64_w => {
-            const T = Width(h);
-            const wb = h == .ldp32_w or h == .ldp64_w;
+        .ldp32, .ldp32_w => {
+            const wb = h == .ldp32_w;
             const b = slot(x, w, 2);
             const base = b.*;
             const va = if (wb) base +% (imm & all(fld(w, 5))) else base +% imm;
-            const v = ld2(T, cpu, va) orelse return .fault;
+            const v = ld2(u32, cpu, va) orelse return .fault;
             if (wb) b.* = base +% imm;
-            if (T == u64) {
-                slot(x, w, 1).* = v.a;
-                slot(x, w, 3).* = v.b;
-            } else {
-                // LDPSW: d = 32
-                const s = sh(w, 4);
-                slot(x, w, 1).* = @bitCast(@as(i64, @bitCast(v.a << s)) >> s);
-                slot(x, w, 3).* = @bitCast(@as(i64, @bitCast(v.b << s)) >> s);
-            }
+            const s = sh(w, 4);
+            slot(x, w, 1).* = @bitCast(@as(i64, @bitCast(v.a << s)) >> s);
+            slot(x, w, 3).* = @bitCast(@as(i64, @bitCast(v.b << s)) >> s);
             return .cont;
         },
-        .stp32, .stp64, .stp32_w, .stp64_w => {
-            const T = Width(h);
-            const wb = h == .stp32_w or h == .stp64_w;
+        .stp32, .stp32_w => {
+            const wb = h == .stp32_w;
             const b = slot(x, w, 2);
             const base = b.*;
             const va = if (wb) base +% (imm & all(fld(w, 5))) else base +% imm;
-            const r = stN(T, 2, cpu, va, slot(x, w, 1).*, slot(x, w, 3).*, 0, 0);
+            const r = stN(u32, 2, cpu, va, slot(x, w, 1).*, slot(x, w, 3).*, 0, 0);
             if (r == st_fault) return .fault;
             if (wb) b.* = base +% imm;
             return stored(r);
@@ -569,9 +668,8 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
             const cw: u6 = @intCast((g & 8) << 2);
             const nz = nzcvPtr(x);
             const cin: u64 = (nz.* >> 29) & 1;
-            // Carry in at bit cw: the W form's low halves must stay zero.
-            const r = addFlags(slot(x, w, 2).* << cw, (slot(x, w, 3).* ^ all(g & 1)) << cw, cin << cw);
-            if (g & 2 != 0) nz.* = r.f;
+            const r = addFlags4(slot(x, w, 2).* << cw, (slot(x, w, 3).* ^ all(g & 1)) << cw, cin << cw);
+            if (g & 2 != 0) nz.* = r.f << 28;
             slot(x, w, 1).* = (r.r >> cw) & all((g >> 2) & 1);
             return .cont;
         },
@@ -630,54 +728,8 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
             if (h == .stp_q_w) b.* = base +% imm;
             return stored(r);
         },
-        .bcond_x, .cbz_x, .tbz_x, .bcond, .cbz, .tbz => {
-            const taken = switch (h) {
-                .bcond, .bcond_x => condTaken(x, w >> 32),
-                .cbz, .cbz_x => ((slot(x, w, 1).* & (ones >> sh(w, 5))) == 0) != (fld(w, 4) != 0),
-                .tbz, .tbz_x => (slot(x, w, 1).* >> sh(w, 4)) & 1 == fld(w, 5),
-                else => comptime unreachable,
-            };
-            switch (h) {
-                .bcond, .cbz, .tbz => {
-                    x[ops.zr] = if (taken) imm else end_pc;
-                    return .done;
-                },
-                else => {
-                    if (!taken) return .cont;
-                    x[ops.zr] = imm;
-                    return .side;
-                },
-            }
-        },
-        .b_f => return .cont,
-        .bl_f => {
-            x[30] = (imm & ~@as(u64, 0xfff)) +% ((w >> 32) & 0xffff);
-            return .cont;
-        },
-        .b => {
-            x[ops.zr] = imm;
-            return .done;
-        },
-        .bl => {
-            x[30] = end_pc;
-            x[ops.zr] = imm;
-            return .done;
-        },
-        .br => {
-            x[ops.zr] = slot(x, w, 2).*;
-            return .done;
-        },
-        .blr => {
-            const t = slot(x, w, 2).*;
-            x[30] = end_pc;
-            x[ops.zr] = t;
-            return .done;
-        },
-        .goto => {
-            x[ops.zr] = imm;
-            return .done;
-        },
         .generic => return execGeneric(cpu, x, @truncate(w >> 32), imm),
+        else => unreachable,
     }
 }
 
@@ -699,24 +751,28 @@ inline fn word(o: [*]const Op) u64 {
 /// every block end); anything that could invalidate the block itself (a
 /// store into decoded code, IC IVAU) ends it with .stop.
 pub fn runOps(o0: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64, pc0: u64, n: u64, left0: u64) Exit {
-    @setEvalBranchQuota(10000);
+    @setEvalBranchQuota(20000);
     var left = left0;
     var o = o0;
     var w = word(o);
-    // One central dispatch (a plain loop around the switch); see kwemu.md.
-    // What follows an op that does not continue is outside the switch, so
-    // `inline else` does not copy it into every kind that can leave
-    // (a64/performance.md, Rejected designs: the smaller function runs cold
-    // code 4-8% faster).
+    var nz4: u32 = nzcvPtr(x).* >> 28;
     while (true) {
-        const r: Next = switch (@as(H, @enumFromInt(@as(u8, @truncate(w))))) {
-            inline else => |h| blk: {
-                if (kwemu.stats_on) {
-                    cpu.priv.stats.op_hist[@intFromEnum(h)] += 1;
-                    const g = &cpu.priv.stats.jit.hb_gen;
-                    if (h != .goto) g[@intCast(g[tier.Ax.cur])] += 1;
+        const tag: H = @enumFromInt(@as(u8, @truncate(w)));
+        if (kwemu.stats_on) {
+            cpu.priv.stats.op_hist[@intFromEnum(tag)] += 1;
+            const g = &cpu.priv.stats.jit.hb_gen;
+            if (tag != .goto) g[@intCast(g[tier.Ax.cur])] += 1;
+        }
+        const r: Next = switch (tag) {
+            inline .nop, .movi, .movk, .mov, .add_i, .adds_i, .logic_i, .ands_i, .addsub_r, .addsubs_r, .add_rr, .adds_rr, .logic_r, .ands_r, .ubfm, .sbfm, .csel, .madd, .ldr8_i, .ldr16_i, .ldr32_i, .ldr64_i, .ldr32_w, .ldr64_w, .ldr32_r, .ldr64_r, .str8_i, .str16_i, .str32_i, .str64_i, .str32_w, .str64_w, .str32_r, .str64_r, .ldp64, .ldp64_w, .stp64, .stp64_w, .bcond_x, .cbz_x, .tbz_x, .bcond, .cbz, .tbz, .b_f, .bl_f, .b, .bl, .br, .blr, .goto => |h| doHotOp(h, w, o, x, cpu, end_pc, &nz4),
+            else => blk: {
+                if (tag == .ccmp or tag == .adc or tag == .generic) {
+                    nzcvPtr(x).* = nz4 << 28;
+                    const cr = doColdOp(tag, w, o, x, cpu);
+                    nz4 = nzcvPtr(x).* >> 28;
+                    break :blk cr;
                 }
-                break :blk doOp(h, w, o, x, cpu, end_pc);
+                break :blk doColdOp(tag, w, o, x, cpu);
             },
         };
         if (r != .cont) {
@@ -727,6 +783,7 @@ pub fn runOps(o0: [*]const Op, x: [*]u64, cpu: *Cpu, end_pc: u64, pc0: u64, n: u
                 w = word(o);
                 continue;
             }
+            nzcvPtr(x).* = nz4 << 28;
             return .{ .next = r, .op = o, .left = left };
         }
         o += 1;
