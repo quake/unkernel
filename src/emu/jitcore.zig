@@ -2682,7 +2682,22 @@ pub fn Jit(comptime I: type) type {
             return I.selfLoop(I.ops(cpu, b)[b.n - 1], b);
         }
 
-        /// Collect the region for b (see above).
+        /// Compiled, valid, usable non-self-loop block at pc `t` that may join
+        /// a new region immediately as a hot guest member.
+        fn hotGuestAt(cpu: *Cpu, t: u64) ?u32 {
+            const set = kwemu.blockSet(t);
+            for (cpu.priv.blocks[set..][0..kwemu.block_ways], set..) |*c, i| {
+                if (c.pc != t) continue;
+                if (c.jx.st < compiled or !usable(cpu, c) or !current(cpu, c) or selfLoop(cpu, c)) return null;
+                return @intCast(i);
+            }
+            return null;
+        }
+
+        /// Collect the region for b: heat-ranked best-first trace expansion along
+        /// reachable edges (including up to 4 already-compiled direct hot guests),
+        /// then heat-ranked warm same-page blocks, then remaining reachable blocks
+        /// by descending heat so cold neighbors still compile without displacing hot ones.
         fn gatherRegion(cpu: *Cpu, b: *Block, rg: *Region) void {
             const st = &cpu.priv.jit;
             const limit = @min(st.region_max, max_members);
@@ -2696,33 +2711,138 @@ pub fn Jit(comptime I: type) type {
                 freeSlot(cpu, i, .grow);
                 st.grows += 1;
             }
-            pageWarm(cpu, b, rg, limit);
-            var q: usize = 0;
-            while (q < rg.n and rg.n < limit) : (q += 1) {
-                const m = rg.block(q);
-                for (I.ops(cpu, m)) |o| {
-                    for (I.targets(o, m)) |t| {
-                        if (rg.n == limit) return;
-                        if (t) |pc| if (candidate(cpu, b, pc)) |i| addMember(rg, i);
+            // Priority 1: Best-first expansion over warm reachable blocks & up to 4
+            // already-compiled direct hot guests.
+            const warm_min: u32 = st.threshold >> warm_shift;
+            const Cand = struct { idx: u32, heat: u32, guest: bool };
+            var front: [64]Cand = undefined;
+            var nf: usize = 0;
+            var expanded: usize = 0;
+            var guests_added: usize = 0;
+            const max_init_guests: usize = 4;
+
+            while (rg.n < limit) {
+                while (expanded < rg.n) : (expanded += 1) {
+                    const m = rg.block(expanded);
+                    for (I.ops(cpu, m)) |o| {
+                        for (I.targets(o, m)) |t_opt| {
+                            const pc = t_opt orelse continue;
+                            var idx: u32 = undefined;
+                            var heat: u32 = undefined;
+                            var guest = false;
+                            if (candidate(cpu, b, pc)) |ci| {
+                                heat = heatOf(cpu, &cpu.priv.blocks[ci]);
+                                idx = ci;
+                            } else if (st.threshold > 1 and guests_added < max_init_guests) {
+                                const gi = hotGuestAt(cpu, pc) orelse continue;
+                                idx = gi;
+                                heat = st.threshold;
+                                guest = true;
+                            } else continue;
+                            var dup = false;
+                            for (rg.idx[0..rg.n]) |x| if (x == idx) {
+                                dup = true;
+                                break;
+                            };
+                            if (dup) continue;
+                            for (front[0..nf]) |f| if (f.idx == idx) {
+                                dup = true;
+                                break;
+                            };
+                            if (dup or nf >= front.len) continue;
+                            front[nf] = .{ .idx = idx, .heat = heat, .guest = guest };
+                            nf += 1;
+                        }
                     }
                 }
+                var best: ?usize = null;
+                for (front[0..nf], 0..) |f, fi| {
+                    if (f.guest and guests_added >= max_init_guests) continue;
+                    if (f.heat < warm_min) continue;
+                    if (best == null or f.heat > front[best.?].heat) best = fi;
+                }
+                const bi = best orelse break;
+                const pick = front[bi];
+                nf -= 1;
+                front[bi] = front[nf];
+                addMember(rg, pick.idx);
+                if (pick.guest) guests_added += 1;
+            }
+            // Priority 2: Remaining warm blocks on b's page, ranked by descending heat.
+            if (rg.n < limit) pageWarm(cpu, b, rg, limit);
+            // Priority 3: Remaining reachable blocks (heat < warm_min) by descending heat.
+            while (rg.n < limit) {
+                while (expanded < rg.n) : (expanded += 1) {
+                    const m = rg.block(expanded);
+                    for (I.ops(cpu, m)) |o| {
+                        for (I.targets(o, m)) |t_opt| {
+                            const pc = t_opt orelse continue;
+                            const ci = candidate(cpu, b, pc) orelse continue;
+                            var dup = false;
+                            for (rg.idx[0..rg.n]) |x| if (x == ci) {
+                                dup = true;
+                                break;
+                            };
+                            if (dup) continue;
+                            for (front[0..nf]) |f| if (f.idx == ci) {
+                                dup = true;
+                                break;
+                            };
+                            if (dup or nf >= front.len) continue;
+                            front[nf] = .{ .idx = ci, .heat = heatOf(cpu, &cpu.priv.blocks[ci]), .guest = false };
+                            nf += 1;
+                        }
+                    }
+                }
+                var best: ?usize = null;
+                for (front[0..nf], 0..) |f, fi| {
+                    if (f.guest) continue;
+                    var in_rg = false;
+                    for (rg.idx[0..rg.n]) |x| if (x == f.idx) {
+                        in_rg = true;
+                        break;
+                    };
+                    if (in_rg) continue;
+                    if (best == null or f.heat > front[best.?].heat) best = fi;
+                }
+                const bi = best orelse break;
+                const pick = front[bi];
+                nf -= 1;
+                front[bi] = front[nf];
+                addMember(rg, pick.idx);
             }
         }
 
-        /// Add the blocks of b's page that could be members (`candidate`) and have
-        /// counted at least threshold >> warm_shift: most of them would get hot
-        /// later, one at a time, and each would compile the region again to join
-        /// it (`findRegion`). Probes every pc of the page (A64: instructions are
-        /// 4-byte aligned); runs before the breadth-first search, so a module
-        /// that does not fit the buffer drops cold members first.
+        /// Add the hottest remaining warm blocks of b's page (`heat >= threshold >> warm_shift`).
         fn pageWarm(cpu: *Cpu, b: *const Block, rg: *Region, limit: usize) void {
             const min = cpu.priv.jit.threshold >> warm_shift;
+            const need = limit - rg.n;
+            if (need == 0) return;
+            const Warm = struct { idx: u32, heat: u32 };
+            var top: [max_members]Warm = undefined;
+            var nt: usize = 0;
             const base = b.pc & ~@as(u64, 0xfff);
             var pc = base;
-            while (pc < base + 4096 and rg.n < limit) : (pc += 4) {
+            while (pc < base + 4096) : (pc += 4) {
                 const i = candidate(cpu, b, pc) orelse continue;
-                if (heatOf(cpu, &cpu.priv.blocks[i]) >= min) addMember(rg, i);
+                const h = heatOf(cpu, &cpu.priv.blocks[i]);
+                if (h < min) continue;
+                var dup = false;
+                for (rg.idx[0..rg.n]) |x| if (x == i) {
+                    dup = true;
+                    break;
+                };
+                if (dup) continue;
+                // Insert into top[0..nt] sorted descending by heat (at most `need` entries).
+                var pos: usize = nt;
+                while (pos > 0 and top[pos - 1].heat < h) : (pos -= 1) {}
+                if (pos >= need) continue;
+                if (nt < need) nt += 1;
+                var j = nt - 1;
+                while (j > pos) : (j -= 1) top[j] = top[j - 1];
+                top[pos] = .{ .idx = i, .heat = h };
             }
+            for (top[0..nt]) |w| addMember(rg, w.idx);
         }
 
         /// Reorder `rg.idx[0..rg.n]` in reverse post-order (RPO) over static edges so
