@@ -86,32 +86,45 @@ fn mask(o: Op) u16 {
 }
 
 /// Push an i32, nonzero when conditional branch o (either form) is taken
-/// (opexec.zig: B.cond, CBZ/CBNZ, TBZ/TBNZ).
-fn taken(e: *Emit, o: Op) void {
+/// (or not taken when `invert` is true).
+fn takenInv(e: *Emit, o: Op, invert: bool) void {
     switch (o.h) {
         .bcond, .bcond_x => {
-            // AL and NV (all 16 bits): taken whatever the flags.
-            if (mask(o) == 0xffff) e.k32(1) else alu.cond(e, mask(o));
+            const m = if (invert) ~mask(o) else mask(o);
+            if (m == 0xffff) e.k32(1) else if (m == 0) e.k32(0) else alu.cond(e, m);
         },
         .cbz, .cbz_x => {
             // taken = (a & (~0 >> e)) == 0, inverted by d (CBNZ); e = 32: W
+            const nz = (o.d != 0) != invert;
             cm.get(e, o.a);
             if (o.e == 32) {
                 e.op(W.i32_wrap);
-                e.op(W.i32_eqz);
+                if (nz) {
+                    e.k32(0);
+                    e.op(W.i32_ne);
+                } else e.op(W.i32_eqz);
+            } else if (nz) {
+                e.k64(0);
+                e.op(W.i64_ne);
             } else e.op(W.i64_eqz);
-            if (o.d != 0) e.op(W.i32_eqz);
         },
         .tbz, .tbz_x => {
             // taken = bit d of a == e (TBZ: 0, TBNZ: 1)
+            const nz = (o.e != 0) != invert;
             cm.get(e, o.a);
             e.k64(@as(u64, 1) << @intCast(o.d & 63));
             e.op(W.i64_and);
-            e.op(W.i64_eqz);
-            if (o.e != 0) e.op(W.i32_eqz);
+            if (nz) {
+                e.k64(0);
+                e.op(W.i64_ne);
+            } else e.op(W.i64_eqz);
         },
         else => unreachable,
     }
+}
+
+fn taken(e: *Emit, o: Op) void {
+    takenInv(e, o, false);
 }
 
 pub fn emit(e: *Emit, o: Op, at: At) void {
@@ -159,8 +172,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     const pos_tk: usize = if (e.v2) rg.pos[t_taken.?] else t_taken.?;
                     const same_cl_tk = !e.v2 or rg.cl[t_taken.?] == rg.cl[rg.cur];
                     if (same_cl_tk and pos_tk == pos_cur + 1) {
-                        taken(e, o);
-                        e.op(W.i32_eqz);
+                        takenInv(e, o, true);
                         e.open(W.@"if", W.void_t);
                         e.toMember(rg, t_fall.?);
                         e.close();
@@ -179,8 +191,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     e.close();
                     e.exit(at.b.end_pc, jc.code_done);
                 } else {
-                    taken(e, o);
-                    e.op(W.i32_eqz);
+                    takenInv(e, o, true);
                     e.open(W.@"if", W.void_t);
                     e.toMember(rg, t_fall.?);
                     e.close();

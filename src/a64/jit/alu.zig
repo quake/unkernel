@@ -91,6 +91,8 @@ pub const Ext = struct {
     kind: Kind = .exact,
     /// .add / .sub: B is this constant (else it is in l_fb).
     bk: ?u64 = null,
+    /// 32-bit W-form lazy flags: l_fa, l_fb/bk, l_fr hold unshifted 32-bit values.
+    w32: bool = false,
     /// CCMP/CCMN: the flags are those of `kind` when l_fc != 0, else `def`
     /// (bits 3..0 = N, Z, C, V).
     ccmp: bool = false,
@@ -188,6 +190,7 @@ fn effect(e: *Emit, o: Op) Fx {
 pub const LazyState = struct {
     kind: Kind = .exact,
     bk: ?u64 = null,
+    w32: bool = false,
     ccmp: bool = false,
     def: u4 = 0,
     synced: bool = true,
@@ -208,6 +211,7 @@ pub fn saveState(e: *const Emit) LazyState {
     return .{
         .kind = x.kind,
         .bk = x.bk,
+        .w32 = x.w32,
         .ccmp = x.ccmp,
         .def = x.def,
         .synced = x.synced,
@@ -217,6 +221,7 @@ pub fn saveState(e: *const Emit) LazyState {
 pub fn restoreState(e: *Emit, s: LazyState) void {
     e.x.alu.kind = s.kind;
     e.x.alu.bk = s.bk;
+    e.x.alu.w32 = s.w32;
     e.x.alu.ccmp = s.ccmp;
     e.x.alu.def = s.def;
     e.x.alu.synced = s.synced;
@@ -395,9 +400,10 @@ fn isDead(e: *Emit, at: At) bool {
 /// `head_dead`). A self-loop that is a region's guest materialises them as
 /// every member does: with lazy flags there, the A64 block fuzz found a stale
 /// NZCV written back (seed 12899, KWEMU_JIT_SIMD=0).
-fn produced(e: *Emit, at: At, kind: Kind, bk: ?u64, ccmp: bool, def: u4) void {
+fn produced(e: *Emit, at: At, kind: Kind, bk: ?u64, ccmp: bool, def: u4, w32: bool) void {
     e.x.alu.kind = kind;
     e.x.alu.bk = bk;
+    e.x.alu.w32 = w32;
     e.x.alu.ccmp = ccmp;
     e.x.alu.def = def;
     e.x.alu.synced = kind == .exact;
@@ -414,6 +420,7 @@ fn produced(e: *Emit, at: At, kind: Kind, bk: ?u64, ccmp: bool, def: u4) void {
 pub fn exactNow(e: *Emit) void {
     e.x.alu.kind = .exact;
     e.x.alu.bk = null;
+    e.x.alu.w32 = false;
     e.x.alu.ccmp = false;
     e.x.alu.synced = true;
 }
@@ -446,6 +453,254 @@ fn condOf(mask: u16) ?u4 {
 
 fn pushB(e: *Emit) void {
     if (e.x.alu.bk) |k| e.k64(k) else e.get(l_fb);
+}
+fn pushA32(e: *Emit) void {
+    e.get(l_fa);
+    e.op(W.i32_wrap);
+}
+fn pushB32(e: *Emit) void {
+    if (e.x.alu.bk) |k| e.k32(@bitCast(@as(u32, @truncate(k)))) else {
+        e.get(l_fb);
+        e.op(W.i32_wrap);
+    }
+}
+fn pushR32(e: *Emit) void {
+    e.get(l_fr);
+    e.op(W.i32_wrap);
+}
+
+/// Push V in bit 31 (i32) for 32-bit lazy flags.
+fn overflow32(e: *Emit) void {
+    const x = &e.x.alu;
+    if (x.kind == .sub) {
+        if (x.bk) |k| {
+            pushA32(e);
+            if ((k >> 31) & 1 != 0) {
+                e.k32(-1);
+                e.op(W.i32_xor);
+            }
+        } else {
+            pushA32(e);
+            pushB32(e);
+            e.op(W.i32_xor);
+        }
+        pushA32(e);
+        pushR32(e);
+        e.op(W.i32_xor);
+        e.op(W.i32_and);
+    } else {
+        pushA32(e);
+        pushR32(e);
+        e.op(W.i32_xor);
+        if (x.bk) |k| {
+            pushR32(e);
+            if ((k >> 31) & 1 != 0) {
+                e.k32(-1);
+                e.op(W.i32_xor);
+            }
+        } else {
+            pushB32(e);
+            pushR32(e);
+            e.op(W.i32_xor);
+        }
+        e.op(W.i32_and);
+    }
+}
+
+fn sign32(e: *Emit, set: bool) void {
+    e.k32(0);
+    e.op(if (set) W.i32_lt_s else W.i32_ge_s);
+}
+fn carryAdd32(e: *Emit, set: bool) void {
+    pushR32(e);
+    pushA32(e);
+    e.op(if (set) W.i32_lt_u else W.i32_ge_u);
+}
+fn zero32(e: *Emit, ne: bool) void {
+    pushR32(e);
+    if (ne) {
+        e.k32(0);
+        e.op(W.i32_ne);
+    } else e.op(W.i32_eqz);
+}
+
+/// Push an i32 (0 or 1): condition c (0..13) holds for 32-bit lazy flags.
+fn inner32(e: *Emit, c: u4) void {
+    const pos = c & 1 == 0;
+    if (c >> 1 == 2) { // MI / PL
+        pushR32(e);
+        return sign32(e, pos);
+    }
+    const bk_zero = e.x.alu.bk != null and @as(u32, @truncate(e.x.alu.bk.?)) == 0;
+    switch (e.x.alu.kind) {
+        .exact => unreachable,
+        .sub => switch (c >> 1) {
+            1 => if (bk_zero) e.k32(@intFromBool(pos)) else { // CS / CC
+                pushA32(e);
+                pushB32(e);
+                e.op(if (pos) W.i32_ge_u else W.i32_lt_u);
+            },
+            3 => if (bk_zero) e.k32(@intFromBool(!pos)) else { // VS / VC
+                overflow32(e);
+                sign32(e, pos);
+            },
+            else => {
+                if (bk_zero and (c == 0 or c == 9)) {
+                    pushA32(e);
+                    e.op(W.i32_eqz);
+                } else {
+                    pushA32(e);
+                    pushB32(e);
+                    e.op(switch (c) {
+                        0 => W.i32_eq,
+                        1 => W.i32_ne,
+                        8 => W.i32_gt_u,
+                        9 => W.i32_le_u,
+                        10 => W.i32_ge_s,
+                        11 => W.i32_lt_s,
+                        12 => W.i32_gt_s,
+                        13 => W.i32_le_s,
+                        else => unreachable,
+                    });
+                }
+            },
+        },
+        .add => switch (c >> 1) {
+            0 => zero32(e, !pos),
+            1 => if (bk_zero) e.k32(@intFromBool(!pos)) else carryAdd32(e, pos),
+            3 => if (bk_zero) e.k32(@intFromBool(!pos)) else {
+                overflow32(e);
+                sign32(e, pos);
+            },
+            4 => if (bk_zero) e.k32(@intFromBool(!pos)) else {
+                carryAdd32(e, pos);
+                zero32(e, pos);
+                e.op(if (pos) W.i32_and else W.i32_or);
+            },
+            5, 6 => {
+                if (bk_zero) {
+                    pushR32(e);
+                    if (c >> 1 == 5) {
+                        sign32(e, !pos);
+                    } else {
+                        e.k32(0);
+                        e.op(if (pos) W.i32_gt_s else W.i32_le_s);
+                    }
+                } else {
+                    pushR32(e);
+                    overflow32(e);
+                    e.op(W.i32_xor);
+                    sign32(e, !pos);
+                    if (c >> 1 == 6) {
+                        zero32(e, pos);
+                        e.op(if (pos) W.i32_and else W.i32_or);
+                    }
+                }
+            },
+            else => unreachable,
+        },
+        .logic => switch (c >> 1) {
+            0 => zero32(e, !pos),
+            1, 3, 4 => e.k32(if (pos) 0 else 1),
+            5 => {
+                pushR32(e);
+                sign32(e, !pos);
+            },
+            6 => {
+                pushR32(e);
+                e.k32(0);
+                e.op(if (pos) W.i32_gt_s else W.i32_le_s);
+            },
+            else => unreachable,
+        },
+    }
+}
+
+/// Direct i32 bit test on exact `l_nzcv` (N=31, Z=30, C=29, V=28), avoiding
+/// the variable-shift `mask >> (l_nzcv >> 28)`. Always pushes 0 or 1.
+fn exactCond(e: *Emit, c: u4) void {
+    const pos = c & 1 == 0;
+    switch (c >> 1) {
+        0 => { // EQ / NE: Z (bit 30)
+            e.get(cm.l_nzcv);
+            e.op(W.i32_wrap);
+            e.k32(0x4000_0000);
+            e.op(W.i32_and);
+            if (pos) {
+                e.k32(0);
+                e.op(W.i32_ne);
+            } else e.op(W.i32_eqz);
+        },
+        1 => { // CS / CC: C (bit 29)
+            e.get(cm.l_nzcv);
+            e.op(W.i32_wrap);
+            e.k32(0x2000_0000);
+            e.op(W.i32_and);
+            if (pos) {
+                e.k32(0);
+                e.op(W.i32_ne);
+            } else e.op(W.i32_eqz);
+        },
+        2 => { // MI / PL: N (bit 31, sign bit)
+            e.get(cm.l_nzcv);
+            e.op(W.i32_wrap);
+            e.k32(0);
+            e.op(if (pos) W.i32_lt_s else W.i32_ge_s);
+        },
+        3 => { // VS / VC: V (bit 28)
+            e.get(cm.l_nzcv);
+            e.op(W.i32_wrap);
+            e.k32(0x1000_0000);
+            e.op(W.i32_and);
+            if (pos) {
+                e.k32(0);
+                e.op(W.i32_ne);
+            } else e.op(W.i32_eqz);
+        },
+        4 => { // HI / LS: C=1 & Z=0
+            e.get(cm.l_nzcv);
+            e.op(W.i32_wrap);
+            e.k32(0x6000_0000);
+            e.op(W.i32_and);
+            e.k32(0x2000_0000);
+            e.op(if (pos) W.i32_eq else W.i32_ne);
+        },
+        5 => { // GE / LT: N == V -> (v ^ (v << 3)) >= 0
+            e.get(cm.l_nzcv);
+            e.op(W.i32_wrap);
+            e.get(cm.l_nzcv);
+            e.op(W.i32_wrap);
+            e.k32(3);
+            e.op(W.i32_shl);
+            e.op(W.i32_xor);
+            e.k32(0);
+            e.op(if (pos) W.i32_ge_s else W.i32_lt_s);
+        },
+        6 => { // GT / LE: (N == V) & !Z  /  (N != V) | Z
+            e.get(cm.l_nzcv);
+            e.op(W.i32_wrap);
+            e.get(cm.l_nzcv);
+            e.op(W.i32_wrap);
+            e.k32(3);
+            e.op(W.i32_shl);
+            e.op(W.i32_xor);
+            e.k32(0);
+            e.op(if (pos) W.i32_ge_s else W.i32_lt_s);
+            e.get(cm.l_nzcv);
+            e.op(W.i32_wrap);
+            e.k32(0x4000_0000);
+            e.op(W.i32_and);
+            if (pos) {
+                e.op(W.i32_eqz);
+                e.op(W.i32_and);
+            } else {
+                e.k32(0);
+                e.op(W.i32_ne);
+                e.op(W.i32_or);
+            }
+        },
+        else => unreachable,
+    }
 }
 
 /// Push V in bit 63: (A ^ B) & (A ^ R) for A - B, (A ^ R) & (B ^ R) for
@@ -615,17 +870,24 @@ fn testMask(e: *Emit, mask: u16, exact: bool) void {
 pub fn cond(e: *Emit, mask: u16) void {
     const x = &e.x.alu;
     if (mask == 0xffff) return e.k32(1);
+    if (mask == 0) return e.k32(0);
     const c = condOf(mask) orelse {
         // Not a condition code's mask: test it against the whole word.
         return testMask(e, mask, false);
     };
-    if (x.kind == .exact) return testMask(e, mask, true);
-    inner(e, c);
+    if (x.kind == .exact) return exactCond(e, c);
+    if (x.w32) inner32(e, c) else inner(e, c);
     if (x.ccmp) {
-        e.k32(@intCast((mask >> x.def) & 1));
-        e.get(l_fc);
-        e.op(W.i32_wrap);
-        e.op(W.select);
+        if (((mask >> x.def) & 1) == 0) {
+            e.get(l_fc);
+            e.op(W.i32_wrap);
+            e.op(W.i32_and);
+        } else {
+            e.get(l_fc);
+            e.op(W.i32_wrap);
+            e.op(W.i32_eqz);
+            e.op(W.i32_or);
+        }
     }
 }
 
@@ -641,6 +903,54 @@ fn materialise(e: *Emit) void {
     if (x.kind == .exact) return e.get(cm.l_nzcv);
     e.statInc(jc.Jx.sync_site + e.site);
     e.site = 0; // a sync no caller named is an exit
+    if (x.w32) {
+        // N: bit 31 of R
+        pushR32(e);
+        e.k32(@bitCast(@as(u32, 0x8000_0000)));
+        e.op(W.i32_and);
+        e.op(W.i64_ext_u);
+        // Z
+        pushR32(e);
+        e.op(W.i32_eqz);
+        e.op(W.i64_ext_u);
+        e.k64(30);
+        e.op(W.i64_shl);
+        e.op(W.i64_or);
+        if (x.kind != .logic) {
+            if (x.bk != null and @as(u32, @truncate(x.bk.?)) == 0) {
+                if (x.kind == .sub) {
+                    e.k64(1 << 29);
+                    e.op(W.i64_or);
+                }
+            } else {
+                // C
+                if (x.kind == .sub) {
+                    pushA32(e);
+                    pushB32(e);
+                    e.op(W.i32_ge_u);
+                } else carryAdd32(e, true);
+                e.op(W.i64_ext_u);
+                e.k64(29);
+                e.op(W.i64_shl);
+                e.op(W.i64_or);
+                // V: bit 31 -> bit 28
+                overflow32(e);
+                e.k32(3);
+                e.op(W.i32_shr_u);
+                e.k32(0x1000_0000);
+                e.op(W.i32_and);
+                e.op(W.i64_ext_u);
+                e.op(W.i64_or);
+            }
+        }
+        if (x.ccmp) {
+            e.k64(@as(u64, x.def) << 28);
+            e.get(l_fc);
+            e.op(W.i32_wrap);
+            e.op(W.select);
+        }
+        return;
+    }
     // N: bit 63 of R to bit 31
     e.get(l_fr);
     e.k64(32);
@@ -747,6 +1057,41 @@ fn logicOp(m: u8) u8 {
 /// lazy locals; `dst` (unless XZR) = R >> cw. `ccmp`: CCMP/CCMN with
 /// default `def` (l_fc already set).
 fn addsFlags(e: *Emit, at: At, sub: bool, bk: ?u64, cw: u6, dst: u8, ccmp: bool, def: u4) void {
+    if (cw != 0) {
+        if (bk) |k| {
+            const k32: u32 = @truncate(k);
+            if (k32 == 0 and dst == ops.zr) {
+                e.tee(l_fa);
+                e.set(l_fr);
+            } else {
+                e.tee(l_fa);
+                e.op(W.i32_wrap);
+                if (k32 != 0) {
+                    e.k32(@bitCast(if (sub) 0 -% k32 else k32));
+                    e.op(W.i32_add);
+                }
+                e.op(W.i64_ext_u);
+                if (dst != ops.zr) {
+                    e.tee(l_fr);
+                    cm.set(e, dst);
+                } else e.set(l_fr);
+            }
+        } else {
+            e.set(l_fb);
+            e.tee(l_fa);
+            e.op(W.i32_wrap);
+            e.get(l_fb);
+            e.op(W.i32_wrap);
+            e.op(if (sub) W.i32_sub else W.i32_add);
+            e.op(W.i64_ext_u);
+            if (dst != ops.zr) {
+                e.tee(l_fr);
+                cm.set(e, dst);
+            } else e.set(l_fr);
+        }
+        produced(e, at, if (sub) .sub else .add, bk, ccmp, def, true);
+        return;
+    }
     if (bk) |k| {
         e.tee(l_fa);
         e.k64(if (sub) 0 -% k else k);
@@ -759,24 +1104,29 @@ fn addsFlags(e: *Emit, at: At, sub: bool, bk: ?u64, cw: u6, dst: u8, ccmp: bool,
     }
     if (dst != ops.zr) {
         e.tee(l_fr);
-        shrU(e, cw);
         cm.set(e, dst);
     } else e.set(l_fr);
-    produced(e, at, if (sub) .sub else .add, bk, ccmp, def);
+    produced(e, at, if (sub) .sub else .add, bk, ccmp, def, false);
 }
 
-/// The unshifted result v of a logical op is on the stack: R = v << cw in
-/// l_fr; `dst` (unless XZR) = v, its low half for a W form.
+/// The unshifted result v of a logical op is on the stack: R in l_fr;
+/// `dst` (unless XZR) = v, its low half for a W form.
 fn logicFlags(e: *Emit, at: At, cw: u6, dst: u8) void {
-    if (dst != ops.zr) {
-        e.tee(cm.l_t);
-        low32(e, cw != 0);
-        cm.set(e, dst);
-        e.get(cm.l_t);
+    if (cw != 0) {
+        if (dst != ops.zr) {
+            e.op(W.i32_wrap);
+            e.op(W.i64_ext_u);
+            e.tee(l_fr);
+            cm.set(e, dst);
+        } else e.set(l_fr);
+        produced(e, at, .logic, null, false, 0, true);
+        return;
     }
-    shl(e, cw);
-    e.set(l_fr);
-    produced(e, at, .logic, null, false, 0);
+    if (dst != ops.zr) {
+        e.tee(l_fr);
+        cm.set(e, dst);
+    } else e.set(l_fr);
+    produced(e, at, .logic, null, false, 0, false);
 }
 
 /// Push slot rotated right by n (1..63; W: its low half by 1..31,
@@ -812,7 +1162,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .mov => {
             cm.get(e, o.b);
-            if (o.imm != ones) {
+            if (o.imm == 0xffff_ffff) {
+                e.op(W.i32_wrap);
+                e.op(W.i64_ext_u);
+            } else if (o.imm != ones) {
                 e.k64(o.imm);
                 e.op(W.i64_and);
             }
@@ -820,11 +1173,18 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .add_i => {
             cm.get(e, o.b);
-            e.k64(o.imm);
-            e.op(W.i64_add);
-            if (o.d != 0) {
-                e.k64(ones >> @intCast(o.d));
-                e.op(W.i64_and);
+            if (o.d == 32) {
+                e.op(W.i32_wrap);
+                e.k32(@bitCast(@as(u32, @truncate(o.imm))));
+                e.op(W.i32_add);
+                e.op(W.i64_ext_u);
+            } else {
+                e.k64(o.imm);
+                e.op(W.i64_add);
+                if (o.d != 0) {
+                    e.k64(ones >> @intCast(o.d));
+                    e.op(W.i64_and);
+                }
             }
             cm.set(e, o.a);
         },
@@ -835,16 +1195,22 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 if (o.f == 0) return;
                 // imm + e is + B or - B, shifted: its low half is 0 for W
                 cm.get(e, o.b);
-                e.k64((o.imm +% o.e) >> cw);
-                e.op(W.i64_add);
-                low32(e, cw != 0);
+                if (cw != 0) {
+                    e.op(W.i32_wrap);
+                    e.k32(@bitCast(@as(u32, @truncate((o.imm +% o.e) >> cw))));
+                    e.op(W.i32_add);
+                    e.op(W.i64_ext_u);
+                } else {
+                    e.k64(o.imm +% o.e);
+                    e.op(W.i64_add);
+                }
                 cm.set(e, o.a);
                 return;
             }
             const sub = o.e != 0;
             cm.get(e, o.b);
-            shl(e, cw);
-            addsFlags(e, at, sub, if (sub) ~o.imm else o.imm, cw, if (o.f != 0) o.a else ops.zr, false, 0);
+            const bk = (if (sub) ~o.imm else o.imm) >> cw;
+            addsFlags(e, at, sub, bk, cw, if (o.f != 0) o.a else ops.zr, false, 0);
         },
         .logic_i => {
             cm.get(e, o.b);
@@ -891,10 +1257,8 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 return;
             }
             cm.get(e, o.b);
-            shl(e, cw);
             if (o.c == ops.zr) return addsFlags(e, at, sub, 0, cw, dst, false, 0);
             if (o.h == .adds_rr) cm.get(e, o.c) else op2(e, o.c, o.d, o.e, o.imm);
-            shl(e, cw);
             addsFlags(e, at, sub, null, cw, dst, false, 0);
         },
         .logic_r, .logic_ror => {
@@ -952,14 +1316,12 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.op(W.i64_ext_u);
             e.set(l_fc);
             cm.get(e, o.b);
-            shl(e, cw);
-            if (o.c == ops.zr) return addsFlags(e, at, sub, imm5 << cw, cw, ops.zr, true, def);
+            if (o.c == ops.zr) return addsFlags(e, at, sub, imm5, cw, ops.zr, true, def);
             cm.get(e, o.c);
             if (imm5 != 0) {
                 e.k64(imm5);
                 e.op(W.i64_add);
             }
-            shl(e, cw);
             addsFlags(e, at, sub, null, cw, ops.zr, true, def);
         },
         .adc => adc(e, o, at),
@@ -1050,7 +1412,7 @@ fn adc(e: *Emit, o: Op, at: At) void {
     e.op(W.i64_shl);
     e.op(W.i64_or);
     e.set(cm.l_nzcv);
-    produced(e, at, .exact, null, false, 0);
+    produced(e, at, .exact, null, false, 0, false);
     if (write) {
         e.get(t_r);
         shrU(e, cw);
