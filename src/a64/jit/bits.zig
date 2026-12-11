@@ -151,15 +151,27 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     switch (o.h) {
         .ubfm => { // ((b << d) >> e) << f
             cm.get(e, o.b);
-            shift(e, W.i64_shl, o.d);
-            shift(e, W.i64_shr_u, o.e);
+            if (o.d == o.e and o.d > 0 and o.d < 64) {
+                mask(e, ones >> @intCast(o.d));
+            } else {
+                shift(e, W.i64_shl, o.d);
+                shift(e, W.i64_shr_u, o.e);
+            }
             shift(e, W.i64_shl, o.f);
             cm.set(e, o.a);
         },
         .sbfm => { // (((b << d) >>a e) << f) & (~0 >> g)
             cm.get(e, o.b);
-            shift(e, W.i64_shl, o.d);
-            shift(e, W.i64_shr_s, o.e);
+            if (o.d == o.e and (o.d == 56 or o.d == 48 or o.d == 32)) {
+                e.op(switch (o.d) {
+                    56 => W.i64_ext8_s,
+                    48 => W.i64_ext16_s,
+                    else => W.i64_ext32_s,
+                });
+            } else {
+                shift(e, W.i64_shl, o.d);
+                shift(e, W.i64_shr_s, o.e);
+            }
             shift(e, W.i64_shl, o.f);
             mask(e, ones >> @intCast(o.g));
             cm.set(e, o.a);

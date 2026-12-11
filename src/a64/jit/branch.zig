@@ -86,29 +86,41 @@ fn mask(o: Op) u16 {
 }
 
 /// Push an i32, nonzero when conditional branch o (either form) is taken
-/// (opexec.zig: B.cond, CBZ/CBNZ, TBZ/TBNZ).
-fn taken(e: *Emit, o: Op) void {
+/// (or not taken when `inv` is true) (opexec.zig: B.cond, CBZ/CBNZ, TBZ/TBNZ).
+fn taken(e: *Emit, o: Op, inv: bool) void {
     switch (o.h) {
         .bcond, .bcond_x => {
-            // AL and NV (all 16 bits): taken whatever the flags.
-            if (mask(o) == 0xffff) e.k32(1) else alu.cond(e, mask(o));
+            const m = if (inv) ~mask(o) else mask(o);
+            if (m == 0xffff) e.k32(1) else if (m == 0) e.k32(0) else alu.cond(e, m);
         },
         .cbz, .cbz_x => {
             // taken = (a & (~0 >> e)) == 0, inverted by d (CBNZ); e = 32: W
+            const nz = (o.d != 0) != inv;
             cm.get(e, o.a);
             if (o.e == 32) {
                 e.op(W.i32_wrap);
-                e.op(W.i32_eqz);
-            } else e.op(W.i64_eqz);
-            if (o.d != 0) e.op(W.i32_eqz);
+                if (!nz) e.op(W.i32_eqz);
+            } else {
+                e.op(W.i64_eqz);
+                if (nz) e.op(W.i32_eqz);
+            }
         },
         .tbz, .tbz_x => {
             // taken = bit d of a == e (TBZ: 0, TBNZ: 1)
+            const nz = (o.e != 0) != inv;
+            const bit = o.d & 63;
             cm.get(e, o.a);
-            e.k64(@as(u64, 1) << @intCast(o.d & 63));
-            e.op(W.i64_and);
-            e.op(W.i64_eqz);
-            if (o.e != 0) e.op(W.i32_eqz);
+            if (bit < 32) {
+                e.op(W.i32_wrap);
+                e.k32(@bitCast(@as(u32, 1) << @intCast(bit)));
+                e.op(W.i32_and);
+                if (!nz) e.op(W.i32_eqz);
+            } else {
+                e.k64(@as(u64, 1) << @intCast(bit));
+                e.op(W.i64_and);
+                e.op(W.i64_eqz);
+                if (nz) e.op(W.i32_eqz);
+            }
         },
         else => unreachable,
     }
@@ -117,7 +129,7 @@ fn taken(e: *Emit, o: Op) void {
 pub fn emit(e: *Emit, o: Op, at: At) void {
     switch (o.h) {
         .bcond_x, .cbz_x, .tbz_x => {
-            taken(e, o);
+            taken(e, o, false);
             e.open(W.@"if", W.void_t);
             if (e.rg) |rg| e.regionSide(rg, o.imm, at.k, at.b) else {
                 e.exit(o.imm, jc.code_side + at.k);
@@ -127,7 +139,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .bcond, .cbz, .tbz => {
             if (at.self_loop) {
-                taken(e, o);
+                taken(e, o, false);
                 e.open(W.@"if", W.void_t);
                 e.backEdge(at.b);
                 e.close();
@@ -147,7 +159,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     jit.sync(e);
                     e.k64(o.imm);
                     e.k64(at.b.end_pc);
-                    taken(e, o);
+                    taken(e, o, false);
                     e.op(W.select);
                     e.set(cm.l_npc);
                     e.k64(jc.code_done);
@@ -159,28 +171,26 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                     const pos_tk: usize = if (e.v2) rg.pos[t_taken.?] else t_taken.?;
                     const same_cl_tk = !e.v2 or rg.cl[t_taken.?] == rg.cl[rg.cur];
                     if (same_cl_tk and pos_tk == pos_cur + 1) {
-                        taken(e, o);
-                        e.op(W.i32_eqz);
+                        taken(e, o, true);
                         e.open(W.@"if", W.void_t);
                         e.toMember(rg, t_fall.?);
                         e.close();
                         e.toMember(rg, t_taken.?);
                     } else {
-                        taken(e, o);
+                        taken(e, o, false);
                         e.open(W.@"if", W.void_t);
                         e.toMember(rg, t_taken.?);
                         e.close();
                         e.toMember(rg, t_fall.?);
                     }
                 } else if (t_taken) |t| {
-                    taken(e, o);
+                    taken(e, o, false);
                     e.open(W.@"if", W.void_t);
                     e.toMember(rg, t);
                     e.close();
                     e.exit(at.b.end_pc, jc.code_done);
                 } else {
-                    taken(e, o);
-                    e.op(W.i32_eqz);
+                    taken(e, o, true);
                     e.open(W.@"if", W.void_t);
                     e.toMember(rg, t_fall.?);
                     e.close();
@@ -190,7 +200,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 jit.sync(e);
                 e.k64(o.imm);
                 e.k64(at.b.end_pc);
-                taken(e, o);
+                taken(e, o, false);
                 e.op(W.select);
                 e.set(cm.l_npc);
                 e.k64(jc.code_done);

@@ -696,13 +696,21 @@ const ones: u64 = std.math.maxInt(u64);
 fn op2(e: *Emit, slot: u8, s1: u8, s2: u8, mask: u64) void {
     if (slot == ops.zr) return e.k64(0);
     cm.get(e, slot);
-    if (s1 != 0) {
-        e.k64(s1);
-        e.op(W.i64_shl);
-    }
-    if (s2 != 0) {
-        e.k64(s2);
-        e.op(W.i64_shr_s);
+    if (s1 == s2 and (s1 == 56 or s1 == 48 or s1 == 32)) {
+        e.op(switch (s1) {
+            56 => W.i64_ext8_s,
+            48 => W.i64_ext16_s,
+            else => W.i64_ext32_s,
+        });
+    } else {
+        if (s1 != 0) {
+            e.k64(s1);
+            e.op(W.i64_shl);
+        }
+        if (s2 != 0) {
+            e.k64(s2);
+            e.op(W.i64_shr_s);
+        }
     }
     if (mask != ones) {
         e.k64(mask);
@@ -767,10 +775,10 @@ fn addsFlags(e: *Emit, at: At, sub: bool, bk: ?u64, cw: u6, dst: u8, ccmp: bool,
 
 /// The unshifted result v of a logical op is on the stack: R = v << cw in
 /// l_fr; `dst` (unless XZR) = v, its low half for a W form.
-fn logicFlags(e: *Emit, at: At, cw: u6, dst: u8) void {
+fn logicFlags(e: *Emit, at: At, cw: u6, dst: u8, mask_low: bool) void {
     if (dst != ops.zr) {
         e.tee(cm.l_t);
-        low32(e, cw != 0);
+        low32(e, mask_low);
         cm.set(e, dst);
         e.get(cm.l_t);
     }
@@ -848,11 +856,17 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .logic_i => {
             cm.get(e, o.b);
-            e.k64(o.imm);
-            e.op(logicOp(o.e));
-            if (o.d != 0) {
-                e.k64(ones >> @intCast(o.d));
+            const m = if (o.d != 0) ones >> @intCast(o.d) else ones;
+            if ((o.e & 3) == 1) {
+                e.k64(o.imm & m);
                 e.op(W.i64_and);
+            } else {
+                e.k64(o.imm);
+                e.op(logicOp(o.e));
+                if (o.d != 0) {
+                    e.k64(m);
+                    e.op(W.i64_and);
+                }
             }
             cm.set(e, o.a);
         },
@@ -865,7 +879,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             e.k64(o.imm);
             e.op(W.i64_and);
             if (dead) return cm.set(e, dst);
-            logicFlags(e, at, @intCast(o.d), dst);
+            logicFlags(e, at, @intCast(o.d), dst, o.d != 0 and o.imm > 0xffff_ffff);
         },
         .addsub_r, .add_rr => {
             // g: bit 0 SUB, bit 3 W
@@ -923,7 +937,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 low32(e, w);
                 return cm.set(e, dst);
             }
-            logicFlags(e, at, if (w) 32 else 0, dst);
+            logicFlags(e, at, if (w) 32 else 0, dst, w);
         },
         .csel => {
             // a = cond ? b : (c ^ inv) + inc; imm: 0..15 mask, 16 inc, 17 inv, 18 W
