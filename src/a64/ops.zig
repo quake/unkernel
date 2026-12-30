@@ -246,6 +246,11 @@ pub const Decoded = packed struct {
     lo: u64,
     imm: u64 = 0,
     ends: bool = false,
+    /// Loads or stores with SP as the base register (`spUse().base`).
+    sp_base: bool = false,
+    /// Writes SP a value that may not be 16-byte aligned and is not `mov_sp`
+    /// (`spUse().breaks and h() != .mov_sp`).
+    sp_ends: bool = false,
 
     pub inline fn op(d: Decoded) Op {
         return @bitCast([2]u64{ d.lo, d.imm });
@@ -325,6 +330,12 @@ fn mk(h: H, a: u8, b: u8, cc: u8, d: u8, e: u8, f: u8, g: u8, imm: u64) Decoded 
 fn ends(d: Decoded) Decoded {
     var r = d;
     r.ends = true;
+    return r;
+}
+inline fn withSp(d: Decoded, base: bool, sp_ends_val: bool) Decoded {
+    var r = d;
+    r.sp_base = base;
+    r.sp_ends = sp_ends_val;
     return r;
 }
 pub fn generic(inst: u32, pc: u64, end: bool) Decoded {
@@ -446,25 +457,28 @@ fn dpImm(inst: u32, pc: u64) Decoded {
             const sub = bit(inst, 30);
             var imm: u64 = bits(inst, 21, 10);
             if (bit(inst, 22)) imm <<= 12;
-            if (!bit(inst, 29)) return mk(if (spUse(inst).breaks) .mov_sp else .add_i, xs(rd), xs(rn), 0, w32(sf), 0, 0, 0, if (sub) 0 -% imm else imm);
+            if (!bit(inst, 29)) {
+                const mov_sp = rd == 31 and !(rn == 31 and sf and (bit(inst, 22) or bits(inst, 21, 10) & 15 == 0));
+                return mk(if (mov_sp) .mov_sp else .add_i, xs(rd), xs(rn), 0, w32(sf), 0, 0, 0, if (sub) 0 -% imm else imm);
+            }
             const B = imm << @intCast(w32(sf));
             return mk(.adds_i, xz(rd), xs(rn), 0, w32(sf), @intFromBool(sub), @intFromBool(rd != 31), 0, if (sub) ~B else B);
         },
         0b100 => { // AND, ORR, EOR, ANDS (immediate)
             const n: u1 = @intFromBool(bit(inst, 22));
             if (!sf and n == 1) return generic(inst, pc, false);
-            const m = c.decodeBitMasks(n, @intCast(bits(inst, 15, 10)), @intCast(bits(inst, 21, 16)), true, if (sf) 64 else 32) orelse
+            const imm = c.decodeWmask(n, @intCast(bits(inst, 15, 10)), @intCast(bits(inst, 21, 16)), if (sf) 64 else 32) orelse
                 return generic(inst, pc, false);
-            const imm = m.wmask;
             const opc = bits(inst, 30, 29);
             if (opc == 3) return mk(.ands_i, xz(rd), xz(rn), 0, w32(sf), 0, @intFromBool(rd != 31), 0, imm);
-            if (rn == 31) return movi(xs(rd), if (opc == 0) 0 else imm); // MOV (bitmask immediate)
+            const sp_ends_val = rd == 31 and !((opc == 0 or rn == 31) and imm & 15 == 0);
+            if (rn == 31) return withSp(movi(xs(rd), if (opc == 0) 0 else imm), false, sp_ends_val); // MOV (bitmask immediate)
             const e: u8 = switch (opc) {
                 0 => 1,
                 1 => 3,
                 else => 2,
             };
-            return mk(.logic_i, xs(rd), xz(rn), 0, w32(sf), e, 0, 0, imm);
+            return withSp(mk(.logic_i, xs(rd), xz(rn), 0, w32(sf), e, 0, 0, imm), false, sp_ends_val);
         },
         0b101 => { // MOVN, MOVZ, MOVK
             const hw = bits(inst, 22, 21);
@@ -487,7 +501,6 @@ fn dpImm(inst: u32, pc: u64) Decoded {
             const imms: u32 = bits(inst, 15, 10);
             if (opc == 3 or sf != n) return generic(inst, pc, false);
             if (!sf and (immr >= 32 or imms >= 32)) return generic(inst, pc, false);
-            _ = c.decodeBitMasks(@intFromBool(n), @intCast(imms), @intCast(immr), false, if (sf) 64 else 32) orelse return generic(inst, pc, false);
             if (rd == 31) return nop();
             const ds: u32 = if (sf) 64 else 32;
             const s1: u8 = @intCast(63 - imms);
@@ -566,7 +579,7 @@ fn dpReg(inst: u32, pc: u64) Decoded {
         if (bits(inst, 23, 22) != 0 or shift > 4) return generic(inst, pc, false);
         const x = extendXform(bits(inst, 15, 13), shift);
         if (setflags) return mk(.addsubs_r, xz(rd), xs(rn), xz(rm), x.s1, x.s2, 0, sub | (if (rd != 31) @as(u8, 2) else 0) | wbit, x.mask);
-        return mk(.addsub_r, xs(rd), xs(rn), xz(rm), x.s1, x.s2, 0, sub | wbit, x.mask);
+        return withSp(mk(.addsub_r, xs(rd), xs(rn), xz(rm), x.s1, x.s2, 0, sub | wbit, x.mask), false, rd == 31);
     }
     if (op2 & 8 != 0) { // data-processing (3 source)
         if (bits(inst, 30, 29) != 0) return generic(inst, pc, false);
@@ -679,12 +692,15 @@ fn branch(inst: u32, pc: u64) Decoded {
 }
 
 fn ldst(inst: u32, pc: u64) Decoded {
-    if (inst & 0xbe00_0000 == 0x0c00_0000) return generic(inst, pc, false); // AdvSIMD structures
-    if (inst & 0x3f00_0000 == 0x0800_0000) return generic(inst, pc, false); // exclusive, ordered
+    if (inst & 0xbe00_0000 == 0x0c00_0000) {
+        const sp_base = c.rn(inst) == 31;
+        return withSp(generic(inst, pc, false), sp_base, sp_base and bit(inst, 23)); // AdvSIMD structures
+    }
+    if (inst & 0x3f00_0000 == 0x0800_0000) return withSp(generic(inst, pc, false), c.rn(inst) == 31, false); // exclusive, ordered
     if (inst & 0x3b00_0000 == 0x1800_0000) return literal(inst, pc);
     if (inst & 0x3800_0000 == 0x2800_0000) return pair(inst, pc);
     if (inst & 0x3800_0000 == 0x3800_0000) return single(inst, pc);
-    return generic(inst, pc, false);
+    return withSp(generic(inst, pc, false), c.rn(inst) == 31, false);
 }
 
 const ld_i = [4]H{ .ldr8_i, .ldr16_i, .ldr32_i, .ldr64_i };
@@ -753,20 +769,22 @@ fn pairZ(inst: u32, pc: u64, comptime zr_ok: bool) Decoded {
     const t2 = c.rt2(inst);
     const wb = idx == 1 or idx == 3;
     const pre: u8 = @intFromBool(idx != 1);
+    const sp_base = n == 31;
+    const sp_ends_val = sp_base and wb and (off & 15) != 0;
     if (!simd) {
-        if (load and (t == 31 or t2 == 31) and !zr_ok) return generic(inst, pc, false);
+        if (load and (t == 31 or t2 == 31) and !zr_ok) return withSp(generic(inst, pc, false), sp_base, sp_ends_val);
         const h: H = if (load)
             (if (scale == 3) (if (wb) H.ldp64_w else .ldp64) else (if (wb) H.ldp32_w else .ldp32))
         else if (scale == 3) (if (wb) H.stp64_w else .stp64) else (if (wb) H.stp32_w else .stp32);
-        return mk(h, xz(t), n, xz(t2), if (signed) 32 else 0, pre, 0, 0, off);
+        return withSp(mk(h, xz(t), n, xz(t2), if (signed) 32 else 0, pre, 0, 0, off), sp_base, sp_ends_val);
     }
     if (scale == 4) {
         const h: H = if (load) (if (wb) H.ldp_q_w else .ldp_q) else if (wb) H.stp_q_w else .stp_q;
-        return mk(h, vs(t), n, vs(t2), 0, pre, 0, 0, off);
+        return withSp(mk(h, vs(t), n, vs(t2), 0, pre, 0, 0, off), sp_base, sp_ends_val);
     }
-    if (load) return generic(inst, pc, false); // LDP S, D
+    if (load) return withSp(generic(inst, pc, false), sp_base, sp_ends_val); // LDP S, D
     const h: H = if (scale == 3) (if (wb) H.stp64_w else .stp64) else (if (wb) H.stp32_w else .stp32);
-    return mk(h, vs(t), n, vs(t2), 0, pre, 0, 0, off);
+    return withSp(mk(h, vs(t), n, vs(t2), 0, pre, 0, 0, off), sp_base, sp_ends_val);
 }
 
 fn single(inst: u32, pc: u64) Decoded {
@@ -820,39 +838,41 @@ fn singleZ(inst: u32, pc: u64, comptime zr_ok: bool) Decoded {
     const n = xs(c.rn(inst));
     const rm = xz(c.rm(inst));
     const pre: u8 = @intFromBool(mode == .pre);
+    const sp_base = n == 31;
+    const sp_ends_wb = sp_base and (off & 15) != 0;
     if (kind == .store) {
         const data = if (simd) vs(t) else xz(t);
         if (scale == 4) return switch (mode) {
-            .imm => mk(.str_q_i, data, n, 0, 0, 0, 0, 0, off),
-            .pre, .post => mk(.str_q_w, data, n, 0, 0, 0, pre, 0, off),
-            .regoff => mk(.str_q_r, data, n, rm, 0, x.s1, x.s2, 0, x.mask),
+            .imm => withSp(mk(.str_q_i, data, n, 0, 0, 0, 0, 0, off), sp_base, false),
+            .pre, .post => withSp(mk(.str_q_w, data, n, 0, 0, 0, pre, 0, off), sp_base, sp_ends_wb),
+            .regoff => withSp(mk(.str_q_r, data, n, rm, 0, x.s1, x.s2, 0, x.mask), sp_base, false),
         };
         return switch (mode) {
-            .imm => mk(st_i[scale], data, n, 0, 0, 0, 0, 0, off),
-            .pre, .post => mk(st_w[scale], data, n, 0, 0, 0, pre, 0, off),
-            .regoff => mk(st_r[scale], data, n, rm, 0, x.s1, x.s2, 0, x.mask),
+            .imm => withSp(mk(st_i[scale], data, n, 0, 0, 0, 0, 0, off), sp_base, false),
+            .pre, .post => withSp(mk(st_w[scale], data, n, 0, 0, 0, pre, 0, off), sp_base, sp_ends_wb),
+            .regoff => withSp(mk(st_r[scale], data, n, rm, 0, x.s1, x.s2, 0, x.mask), sp_base, false),
         };
     }
     if (simd) {
         const v = vs(t);
         if (scale == 4) return switch (mode) {
-            .imm => mk(.ldr_q_i, v, n, 0, 0, 0, 0, 0, off),
-            .pre, .post => mk(.ldr_q_w, v, n, 0, 0, 0, pre, 0, off),
-            .regoff => mk(.ldr_q_r, v, n, rm, 0, x.s1, x.s2, 0, x.mask),
+            .imm => withSp(mk(.ldr_q_i, v, n, 0, 0, 0, 0, 0, off), sp_base, false),
+            .pre, .post => withSp(mk(.ldr_q_w, v, n, 0, 0, 0, pre, 0, off), sp_base, sp_ends_wb),
+            .regoff => withSp(mk(.ldr_q_r, v, n, rm, 0, x.s1, x.s2, 0, x.mask), sp_base, false),
         };
         return switch (mode) {
-            .imm => mk(.ldr_v, v, n, 0, scale, 0, 0, 0, off),
-            .pre, .post => mk(.ldr_v, v, n, 0, scale, 1, pre, 0, off),
-            .regoff => mk(.ldr_v, v, n, rm, scale, 2, x.s1, x.s2, x.mask),
+            .imm => withSp(mk(.ldr_v, v, n, 0, scale, 0, 0, 0, off), sp_base, false),
+            .pre, .post => withSp(mk(.ldr_v, v, n, 0, scale, 1, pre, 0, off), sp_base, sp_ends_wb),
+            .regoff => withSp(mk(.ldr_v, v, n, rm, scale, 2, x.s1, x.s2, x.mask), sp_base, false),
         };
     }
-    if (t == 31 and !zr_ok) return generic(inst, pc, false); // a load into XZR still accesses memory
+    if (t == 31 and !zr_ok) return withSp(generic(inst, pc, false), sp_base, (mode == .pre or mode == .post) and sp_ends_wb); // a load into XZR still accesses memory
     const width: u8 = @as(u8, 8) << @intCast(scale);
     const sx: u8 = if (kind == .zext) 0 else 64 - width;
     const sx32: u8 = @intFromBool(kind == .sext32);
     return switch (mode) {
-        .imm => mk(ld_i[scale], xz(t), n, 0, sx, 0, 0, sx32, off),
-        .pre, .post => mk(ld_w[scale], xz(t), n, 0, sx, 0, pre, sx32, off),
-        .regoff => mk(ld_r[scale], xz(t), n, rm, sx, x.s1, x.s2, sx32, x.mask),
+        .imm => withSp(mk(ld_i[scale], xz(t), n, 0, sx, 0, 0, sx32, off), sp_base, false),
+        .pre, .post => withSp(mk(ld_w[scale], xz(t), n, 0, sx, 0, pre, sx32, off), sp_base, sp_ends_wb),
+        .regoff => withSp(mk(ld_r[scale], xz(t), n, rm, sx, x.s1, x.s2, sx32, x.mask), sp_base, false),
     };
 }

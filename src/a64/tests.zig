@@ -9,6 +9,7 @@
 const std = @import("std");
 const t = std.testing;
 const c = @import("common.zig");
+const ops = @import("ops.zig");
 const decode = @import("decode.zig");
 const mach = @import("machine.zig");
 const run_mod = @import("run.zig");
@@ -619,5 +620,77 @@ test "a64 simd_arith: SDOT, UDOT ILLEGAL while DOTPROD is off, reserved neighbou
         m.code(0x14000, &.{ w, mach.svc0 });
         try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
         try t.expectEqual(@as(u64, w), m.cpu.ev.insn);
+    }
+}
+
+test "a64 ops: fused sp_base/sp_ends matches spUse and decodeWmask matches decodeBitMasks" {
+    for ([_]u7{ 32, 64 }) |ds| {
+        for (0..2) |ni| {
+            for (0..64) |imms| {
+                for (0..64) |immr| {
+                    const got = c.decodeWmask(@intCast(ni), @intCast(imms), @intCast(immr), ds);
+                    const want = c.decodeBitMasks(@intCast(ni), @intCast(imms), @intCast(immr), true, ds);
+                    if (want) |w| {
+                        try t.expectEqual(w.wmask, got.?);
+                    } else {
+                        try t.expectEqual(@as(?u64, null), got);
+                    }
+                }
+            }
+        }
+    }
+    for (0..2) |sfi| {
+        const sf = sfi == 1;
+        const limit: u32 = if (sf) 64 else 32;
+        for (0..limit) |imms| {
+            for (0..limit) |immr| {
+                try t.expect(c.decodeBitMasks(@intCast(sfi), @intCast(imms), @intCast(immr), false, if (sf) 64 else 32) != null);
+            }
+        }
+    }
+    const targeted = [_]u32{
+        0x9100_43ff, // add sp, sp, #16
+        0x9100_13ff, // add sp, sp, #4 (mov_sp)
+        0x9100_03bf, // mov sp, x29 (mov_sp)
+        0xd100_43ff, // sub sp, sp, #16
+        0xd100_13ff, // sub sp, sp, #4 (mov_sp)
+        0xb100_13ff, // adds xzr, sp, #4
+        0x927c_ec1f, // and sp, x0, #~15
+        0x9240_001f, // and sp, x0, #1
+        0xb27c_03ff, // orr sp, xzr, #16
+        0xb240_03ff, // orr sp, xzr, #1
+        0x8b20_63ff, // add sp, sp, x0
+        0xcb20_63ff, // sub sp, sp, x0
+        0xab20_63ff, // adds xzr, sp, x0
+        0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+        0xa9bf_83fd, // stp x29, x0, [sp, #-8]!
+        0xa8c1_7bff, // ldp xzr, x30, [sp], #16 (generic)
+        0x28c1_07e0, // ldp w0, w1, [sp], #8
+        0x6dc1_07e0, // ldp d0, d1, [sp], #16 (generic)
+        0x6dc0_87e0, // ldp d0, d1, [sp], #8 (generic)
+        0xf840_87ff, // ldr xzr, [sp], #8 (generic)
+        0xf940_07e0, // ldr x0, [sp, #8]
+        0x4c40_7be0, // ld1 {v0.16b}, [sp] (generic)
+        0x4cdf_7be0, // ld1 {v0.16b}, [sp], #16 (generic)
+        0xc85f_7fe0, // ldxr x0, [sp] (generic)
+        0xd940_03e0, // ldapur x0, [sp] (generic)
+    };
+    for (targeted) |inst| {
+        const d = ops.decode(inst, 0x1000);
+        const su = ops.spUse(inst);
+        try t.expectEqual(su.base, d.sp_base);
+        try t.expectEqual(su.breaks and d.h() != .mov_sp, d.sp_ends);
+    }
+    var rng = std.Random.DefaultPrng.init(0x5eed_a640);
+    const rand = rng.random();
+    for (0..100_000) |_| {
+        var inst = rand.int(u32);
+        if (rand.boolean()) inst |= 31;
+        if (rand.boolean()) inst |= 31 << 5;
+        const d = ops.decode(inst, 0x1000);
+        if (d.h() == .generic or d.h() == .nop) continue;
+        const su = ops.spUse(inst);
+        try t.expectEqual(su.base, d.sp_base);
+        try t.expectEqual(su.breaks and d.h() != .mov_sp, d.sp_ends);
     }
 }

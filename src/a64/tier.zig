@@ -77,7 +77,7 @@ pub const Blocks = struct {
         const start: u32 = @intCast(cpu.priv.ops_used);
         const arena = cpu.opArena(Op);
         const o = arena[start..][0 .. max_block + 1];
-        var raw: [max_block]u32 = undefined;
+        var raw: [max_block]u32 align(8) = undefined;
         const page = host & ~page_mask;
         const vpage = pc & ~page_mask;
         var n: usize = 0;
@@ -89,8 +89,7 @@ pub const Blocks = struct {
         while (n < max_block) {
             const inst = Cpu.hostRead(u32, page + (cur & page_mask));
             var d = ops.decode(inst, cur);
-            const su = ops.spUse(inst);
-            const sp_ends = su.breaks and d.h() != .mov_sp;
+            const sp_ends = d.sp_ends;
             // Not right before the block's own start (reached through a
             // followed branch): the block would be a self-loop, whose next
             // pass checks nothing. Nor as the last of `max_block`: the
@@ -128,7 +127,7 @@ pub const Blocks = struct {
             const slot: *[2]u64 = @ptrCast(&o[n]);
             slot.* = .{ d.lo, d.imm };
             n += 1;
-            if (su.base) sp_mask = 15;
+            if (d.sp_base) sp_mask = 15;
             breaks = sp_ends;
             if (end or breaks or cur & page_mask == 0 or cur & ~page_mask != vpage) break;
         }
@@ -138,8 +137,13 @@ pub const Blocks = struct {
             n += 1;
         }
         // Volatile: a plain copy loop becomes a memcpy call (an import).
-        const words: [*]volatile u32 = @ptrCast(arena + start + n);
-        for (0..ninsn) |k| words[k] = raw[k];
+        const words64: [*]volatile u64 = @ptrCast(arena + start + n);
+        const raw64: [*]const u64 = @ptrCast(&raw);
+        for (0..ninsn / 2) |k| words64[k] = raw64[k];
+        if (ninsn & 1 != 0) {
+            const words: [*]volatile u32 = @ptrCast(arena + start + n);
+            words[ninsn - 1] = raw[ninsn - 1];
+        }
         cpu.priv.ops_used += n + (ninsn + 3) / 4;
         ar(cpu, Ar.dec_slots, n + (ninsn + 3) / 4);
         b.* = .{

@@ -386,6 +386,21 @@ pub fn decodeBitMasks(n: u1, imms: u6, immr: u6, immediate: bool, datasize: u7) 
     const dmask: u64 = if (datasize == 64) std.math.maxInt(u64) else 0xffff_ffff;
     return .{ .wmask = replicate(welem, esize) & dmask, .tmask = replicate(telem, esize) & dmask };
 }
+/// Logical-immediate wmask only (decodeBitMasks with immediate = true, without tmask).
+pub fn decodeWmask(n: u1, imms: u6, immr: u6, datasize: u7) ?u64 {
+    const combined: u7 = (@as(u7, n) << 6) | @as(u7, ~imms);
+    if (combined <= 1) return null; // len < 1
+    const len: u3 = @intCast(6 - @as(u32, @clz(combined)));
+    const esize: u7 = @as(u7, 1) << len;
+    if (esize > datasize) return null;
+    const levels: u6 = @intCast(esize - 1);
+    if (imms & levels == levels) return null;
+    const S = imms & levels;
+    const R = immr & levels;
+    const welem = ror(ones(@as(u7, S) + 1), R, esize);
+    const dmask: u64 = if (datasize == 64) std.math.maxInt(u64) else 0xffff_ffff;
+    return replicate(welem, esize) & dmask;
+}
 /// The low `k` bits set (k in 0..64).
 pub inline fn ones(k: u7) u64 {
     return if (k >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(k)) - 1;
