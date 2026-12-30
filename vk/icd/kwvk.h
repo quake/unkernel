@@ -107,6 +107,7 @@ struct kw_physical_device {
 	uint64_t max_buffer; /* WebGPU's maxBufferSize */
 	uint32_t ext_token; /* the hello's external.token: the host resolves external buffers (0: it does not) */
 	uint32_t subgroup_size; /* the hello's subgroupSize (1 without it) */
+	int bin_cmds; /* the hello's binCmds: vkQueueSubmit sends binary command stream */
 };
 struct kw_instance {
 	VK_LOADER_DATA loader;
@@ -252,7 +253,8 @@ struct kw_cmdbuf {
 	struct kw_device *dev;
 	struct kw_cmdpool *pool;
 	struct kw_cmdbuf *next, *prev;
-	struct jb cmds; /* comma-separated command objects */
+	struct jb cmds; /* comma-separated command objects, or binary command stream when pd->bin_cmds */
+	struct jb jtmp; /* scratch JSON object for rare commands when pd->bin_cmds */
 	struct kw_written *written; /* buffers and ranges the GPU may write */
 	size_t nwritten, capwritten;
 	/* buffers and ranges the GPU may read: with `written`, what vkQueueSubmit

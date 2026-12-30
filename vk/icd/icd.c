@@ -322,6 +322,10 @@ static void pd_init(struct kw_physical_device *pd, struct kw_reply *rep, int wgp
 	}
 	/* the host turns swapchain images into a page compositor's pictures (wsi.c, external buffers) */
 	pd->ext_token = (uint32_t)js_num(js_get(js_get(rep->json, "external"), "token"), 0);
+	{
+		const char *bc = getenv("KWVK_BIN_CMDS");
+		pd->bin_cmds = (!bc || strcmp(bc, "0") != 0) && js_num(js_get(rep->json, "binCmds"), 0) != 0;
+	}
 	uint32_t t2 = lim(L, "maxTextureDimension2D", 8192);
 	pd->max2d = t2;
 	l->maxImageDimension1D = lim(L, "maxTextureDimension1D", 8192);
@@ -3006,6 +3010,7 @@ static API VkResult CALL kw_vkCreateCommandPool(VkDevice d, const VkCommandPoolC
 static void cb_reset(struct kw_cmdbuf *cb)
 {
 	jb_reset(&cb->cmds);
+	jb_reset(&cb->jtmp);
 	cb->nwritten = 0;
 	cb->nreads = 0;
 	cb->nevops = 0;
@@ -3038,6 +3043,7 @@ static void cb_free(struct kw_cmdbuf *cb)
 	if (cb->next)
 		cb->next->prev = cb->prev;
 	jb_free(&cb->cmds);
+	jb_free(&cb->jtmp);
 	free(cb->written);
 	free(cb->reads);
 	free(cb->evops);
@@ -3098,9 +3104,10 @@ static API VkResult CALL kw_vkBeginCommandBuffer(VkCommandBuffer c, const VkComm
 	cb_reset(CB(c));
 	return VK_SUCCESS;
 }
+static void cb_flush_jtmp(struct kw_cmdbuf *cb);
 static API VkResult CALL kw_vkEndCommandBuffer(VkCommandBuffer c)
 {
-	(void)c;
+	cb_flush_jtmp(CB(c));
 	return VK_SUCCESS;
 }
 static API VkResult CALL kw_vkResetCommandBuffer(VkCommandBuffer c, VkCommandBufferResetFlags f)
@@ -3181,10 +3188,62 @@ static int slot_range(const struct kw_dslot *v, const uint32_t *dyn, uint32_t nd
 	return 1;
 }
 
+/* Binary command opcodes for vkQueueSubmit (negotiated via hello.binCmds).
+ * Rare commands stay JSON wrapped in BIN_JSON so the protocol stays small. */
+enum {
+	BIN_JSON = 0,
+	BIN_BIND_PIPELINE = 1,
+	BIN_BIND_DSETS = 2,
+	BIN_PUSH_CONSTANTS = 3,
+	BIN_DISPATCH = 4,
+	BIN_DRAW = 5,
+	BIN_DRAW_INDEXED = 6,
+	BIN_COPY_BUFFER = 7,
+	BIN_UPDATE_BUFFER = 8,
+	BIN_FILL_BUFFER = 9,
+	BIN_BIND_VERTEX_BUFFERS = 10,
+	BIN_BIND_INDEX_BUFFER = 11,
+	BIN_SET_VIEWPORT = 12,
+	BIN_SET_SCISSOR = 13,
+	BIN_END_RENDER_PASS = 14,
+};
+
+static inline void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static inline void put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static inline void put_f32(uint8_t *p, float v) { memcpy(p, &v, 4); }
+
+static void cb_flush_jtmp(struct kw_cmdbuf *cb)
+{
+	if (!cb->jtmp.n)
+		return;
+	uint8_t hdr[5];
+	hdr[0] = BIN_JSON;
+	put_u32(hdr + 1, (uint32_t)cb->jtmp.n);
+	jb_put(&cb->cmds, hdr, sizeof hdr);
+	jb_put(&cb->cmds, cb->jtmp.p, cb->jtmp.n);
+	jb_reset(&cb->jtmp);
+}
+
+static inline struct jb *cb_bin(struct kw_cmdbuf *cb)
+{
+	if (cb->jtmp.n)
+		cb_flush_jtmp(cb);
+	return &cb->cmds;
+}
+
 /* starts a command object: {"c":"name" */
 static struct jb *cmd(VkCommandBuffer c, const char *name)
 {
-	struct jb *b = &CB(c)->cmds;
+	struct kw_cmdbuf *cb = CB(c);
+	if (cb->dev->pd->bin_cmds) {
+		if (cb->jtmp.n)
+			cb_flush_jtmp(cb);
+		JS(&cb->jtmp, "{\"c\":\"");
+		jb_put(&cb->jtmp, name, strlen(name));
+		JS(&cb->jtmp, "\"");
+		return &cb->jtmp;
+	}
+	struct jb *b = &cb->cmds;
 	if (b->n)
 		JS(b, ",");
 	JS(b, "{\"c\":\"");
@@ -3213,19 +3272,37 @@ static API void CALL kw_vkCmdNextSubpass(VkCommandBuffer c, VkSubpassContents co
 {
 	jb_printf(cmd(c, "vkCmdNextSubpass"), ",\"contents\":%u}", contents);
 }
-static API void CALL kw_vkCmdEndRenderPass(VkCommandBuffer c) { JS(cmd(c, "vkCmdEndRenderPass"), "}"); }
+static API void CALL kw_vkCmdEndRenderPass(VkCommandBuffer c)
+{
+	struct kw_cmdbuf *cb = CB(c);
+	if (cb->dev->pd->bin_cmds) {
+		uint8_t op = BIN_END_RENDER_PASS;
+		jb_put(cb_bin(cb), &op, 1);
+		return;
+	}
+	JS(cmd(c, "vkCmdEndRenderPass"), "}");
+}
 
 static API void CALL kw_vkCmdBindPipeline(VkCommandBuffer c, VkPipelineBindPoint bp, VkPipeline p)
 {
-	struct jb *b = cmd(c, "vkCmdBindPipeline");
-	JU(b, ",\"pipelineBindPoint\":", bp);
-	JU(b, ",\"pipeline\":", OID(p));
-	JS(b, "}");
+	struct kw_cmdbuf *cb = CB(c);
+	if (cb->dev->pd->bin_cmds) {
+		uint8_t rec[6];
+		rec[0] = BIN_BIND_PIPELINE;
+		rec[1] = (uint8_t)bp;
+		put_u32(rec + 2, OID(p));
+		jb_put(cb_bin(cb), rec, sizeof rec);
+	} else {
+		struct jb *b = cmd(c, "vkCmdBindPipeline");
+		JU(b, ",\"pipelineBindPoint\":", bp);
+		JU(b, ",\"pipeline\":", OID(p));
+		JS(b, "}");
+	}
 	struct kw_pipe *kp = HANDLE(struct kw_pipe, p);
 	if (bp <= 1)
-		CB(c)->pipe[bp] = kp;
+		cb->pipe[bp] = kp;
 	if (kp && kp->bad)
-		cb_bad(CB(c), "binds pipeline (id %u), which cannot run on WebGPU (%s)", kp->id, kp->bad);
+		cb_bad(cb, "binds pipeline (id %u), which cannot run on WebGPU (%s)", kp->id, kp->bad);
 }
 
 /* at a draw or dispatch: the bound sets' buffers may be read, and their
@@ -3260,17 +3337,32 @@ static void mark_written(VkCommandBuffer c, int bp)
 static API void CALL kw_vkCmdBindDescriptorSets(VkCommandBuffer c, VkPipelineBindPoint bp, VkPipelineLayout layout, uint32_t first,
 	uint32_t n, const VkDescriptorSet *sets, uint32_t ndyn, const uint32_t *dyn)
 {
-	struct jb *b = cmd(c, "vkCmdBindDescriptorSets");
-	JU(b, ",\"pipelineBindPoint\":", bp);
-	JU(b, ",\"layout\":", OID(layout));
-	JU(b, ",\"firstSet\":", first);
-	JS(b, ",\"descriptorSets\":[");
+	struct kw_cmdbuf *cb = CB(c);
+	int bin = cb->dev->pd->bin_cmds;
+	struct jb *b = NULL;
+	uint32_t stack_ids[16];
+	uint32_t *ids = NULL;
+	if (bin) {
+		ids = n <= 16 ? stack_ids : malloc(n * sizeof *ids);
+		if (n && !ids)
+			abort();
+	} else {
+		b = cmd(c, "vkCmdBindDescriptorSets");
+		JU(b, ",\"pipelineBindPoint\":", bp);
+		JU(b, ",\"layout\":", OID(layout));
+		JU(b, ",\"firstSet\":", first);
+		JS(b, ",\"descriptorSets\":[");
+	}
 	uint32_t di = 0; /* the sets' dynamic offsets follow one another, in set order */
 	for (uint32_t i = 0; i < n; i++) {
 		struct kw_dset *s = HANDLE(struct kw_dset, sets[i]);
-		if (i)
-			JS(b, ",");
-		jb_u64(b, s ? s->id : 0);
+		if (bin) {
+			ids[i] = s ? s->id : 0;
+		} else {
+			if (i)
+				JS(b, ",");
+			jb_u64(b, s ? s->id : 0);
+		}
 		uint32_t nd = 0;
 		if (s && s->layout && s->layout->n) {
 			const struct kw_dsl_binding *lb = &s->layout->b[s->layout->n - 1];
@@ -3283,28 +3375,61 @@ static API void CALL kw_vkCmdBindDescriptorSets(VkCommandBuffer c, VkPipelineBin
 		if (have > nd)
 			have = nd;
 		if (bp <= 1 && first + i < KW_MAX_SETS) {
-			CB(c)->sets[bp][first + i] = s;
+			cb->sets[bp][first + i] = s;
 			uint32_t keep = have < KW_MAX_DYN ? have : KW_MAX_DYN; /* past KW_MAX_DYN: whole buffers */
 			if (keep)
-				memcpy(CB(c)->dyn[bp][first + i], dyn + di, keep * sizeof *dyn);
-			CB(c)->ndyn[bp][first + i] = keep;
+				memcpy(cb->dyn[bp][first + i], dyn + di, keep * sizeof *dyn);
+			cb->ndyn[bp][first + i] = keep;
 		} else if (s) /* another bind point: mark them all now */
 			for (size_t k = 0; k < s->nslots; k++) {
-				cb_written(CB(c), s->slots[k].buf);
-				cb_read_range(CB(c), s->slots[k].buf, 0, KW_WHOLE);
+				cb_written(cb, s->slots[k].buf);
+				cb_read_range(cb, s->slots[k].buf, 0, KW_WHOLE);
 			}
 		di += nd;
 	}
-	JS(b, "],\"dynamicOffsets\":");
-	j_u32s(b, dyn, ndyn);
-	JS(b, "}");
+	if (bin) {
+		struct jb *out = cb_bin(cb);
+		uint8_t hdr[14];
+		hdr[0] = BIN_BIND_DSETS;
+		hdr[1] = (uint8_t)bp;
+		put_u32(hdr + 2, first);
+		put_u32(hdr + 6, n);
+		put_u32(hdr + 10, ndyn);
+		jb_put(out, hdr, sizeof hdr);
+		if (n)
+			jb_put(out, ids, n * 4);
+		if (ndyn)
+			jb_put(out, dyn, ndyn * 4);
+		if (ids != stack_ids)
+			free(ids);
+	} else {
+		JS(b, "],\"dynamicOffsets\":");
+		j_u32s(b, dyn, ndyn);
+		JS(b, "}");
+	}
 }
 
 static API void CALL kw_vkCmdBindVertexBuffers(VkCommandBuffer c, uint32_t first, uint32_t n, const VkBuffer *bufs, const VkDeviceSize *offs)
 {
-	struct jb *b = cmd(c, "vkCmdBindVertexBuffers");
+	struct kw_cmdbuf *cb = CB(c);
 	for (uint32_t i = 0; i < n; i++)
-		cb_read_range(CB(c), HANDLE(struct kw_buffer, bufs[i]), offs[i], KW_WHOLE);
+		cb_read_range(cb, HANDLE(struct kw_buffer, bufs[i]), offs[i], KW_WHOLE);
+	if (cb->dev->pd->bin_cmds) {
+		struct jb *out = cb_bin(cb);
+		uint8_t hdr[9];
+		hdr[0] = BIN_BIND_VERTEX_BUFFERS;
+		put_u32(hdr + 1, first);
+		put_u32(hdr + 5, n);
+		jb_put(out, hdr, sizeof hdr);
+		for (uint32_t i = 0; i < n; i++) {
+			uint8_t item[12];
+			put_u32(item, BUFID(bufs[i]));
+			put_u64(item + 4, offs[i]);
+			jb_put(out, item, sizeof item);
+		}
+		return;
+	}
+	struct jb *b = cmd(c, "vkCmdBindVertexBuffers");
 	jb_printf(b, ",\"firstBinding\":%u,\"buffers\":[", first);
 	for (uint32_t i = 0; i < n; i++)
 		jb_printf(b, i ? ",%u" : "%u", BUFID(bufs[i]));
@@ -3316,12 +3441,42 @@ static API void CALL kw_vkCmdBindVertexBuffers(VkCommandBuffer c, uint32_t first
 
 static API void CALL kw_vkCmdBindIndexBuffer(VkCommandBuffer c, VkBuffer buf, VkDeviceSize off, VkIndexType t)
 {
-	cb_read_range(CB(c), HANDLE(struct kw_buffer, buf), off, KW_WHOLE);
+	struct kw_cmdbuf *cb = CB(c);
+	cb_read_range(cb, HANDLE(struct kw_buffer, buf), off, KW_WHOLE);
+	if (cb->dev->pd->bin_cmds) {
+		uint8_t rec[17];
+		rec[0] = BIN_BIND_INDEX_BUFFER;
+		put_u32(rec + 1, BUFID(buf));
+		put_u64(rec + 5, off);
+		put_u32(rec + 13, (uint32_t)t);
+		jb_put(cb_bin(cb), rec, sizeof rec);
+		return;
+	}
 	jb_printf(cmd(c, "vkCmdBindIndexBuffer"), ",\"buffer\":%u,\"offset\":%llu,\"indexType\":%u}", BUFID(buf), (unsigned long long)off, t);
 }
 
 static API void CALL kw_vkCmdSetViewport(VkCommandBuffer c, uint32_t first, uint32_t n, const VkViewport *v)
 {
+	struct kw_cmdbuf *cb = CB(c);
+	if (cb->dev->pd->bin_cmds) {
+		struct jb *out = cb_bin(cb);
+		uint8_t hdr[9];
+		hdr[0] = BIN_SET_VIEWPORT;
+		put_u32(hdr + 1, first);
+		put_u32(hdr + 5, n);
+		jb_put(out, hdr, sizeof hdr);
+		for (uint32_t i = 0; i < n; i++) {
+			uint8_t item[24];
+			put_f32(item + 0, v[i].x);
+			put_f32(item + 4, v[i].y);
+			put_f32(item + 8, v[i].width);
+			put_f32(item + 12, v[i].height);
+			put_f32(item + 16, v[i].minDepth);
+			put_f32(item + 20, v[i].maxDepth);
+			jb_put(out, item, sizeof item);
+		}
+		return;
+	}
 	struct jb *b = cmd(c, "vkCmdSetViewport");
 	jb_printf(b, ",\"firstViewport\":%u,\"viewports\":[", first);
 	for (uint32_t i = 0; i < n; i++) {
@@ -3334,6 +3489,24 @@ static API void CALL kw_vkCmdSetViewport(VkCommandBuffer c, uint32_t first, uint
 
 static API void CALL kw_vkCmdSetScissor(VkCommandBuffer c, uint32_t first, uint32_t n, const VkRect2D *r)
 {
+	struct kw_cmdbuf *cb = CB(c);
+	if (cb->dev->pd->bin_cmds) {
+		struct jb *out = cb_bin(cb);
+		uint8_t hdr[9];
+		hdr[0] = BIN_SET_SCISSOR;
+		put_u32(hdr + 1, first);
+		put_u32(hdr + 5, n);
+		jb_put(out, hdr, sizeof hdr);
+		for (uint32_t i = 0; i < n; i++) {
+			uint8_t item[16];
+			put_u32(item + 0, (uint32_t)r[i].offset.x);
+			put_u32(item + 4, (uint32_t)r[i].offset.y);
+			put_u32(item + 8, r[i].extent.width);
+			put_u32(item + 12, r[i].extent.height);
+			jb_put(out, item, sizeof item);
+		}
+		return;
+	}
 	struct jb *b = cmd(c, "vkCmdSetScissor");
 	jb_printf(b, ",\"firstScissor\":%u,\"scissors\":[", first);
 	for (uint32_t i = 0; i < n; i++) {
@@ -3405,12 +3578,35 @@ static API void CALL kw_vkCmdDraw(VkCommandBuffer c, uint32_t vc, uint32_t ic, u
 {
 	base_warn(c, "vkCmdDraw", fv || fi);
 	mark_written(c, 0);
+	struct kw_cmdbuf *cb = CB(c);
+	if (cb->dev->pd->bin_cmds) {
+		uint8_t rec[17];
+		rec[0] = BIN_DRAW;
+		put_u32(rec + 1, vc);
+		put_u32(rec + 5, ic);
+		put_u32(rec + 9, fv);
+		put_u32(rec + 13, fi);
+		jb_put(cb_bin(cb), rec, sizeof rec);
+		return;
+	}
 	jb_printf(cmd(c, "vkCmdDraw"), ",\"vertexCount\":%u,\"instanceCount\":%u,\"firstVertex\":%u,\"firstInstance\":%u}", vc, ic, fv, fi);
 }
 static API void CALL kw_vkCmdDrawIndexed(VkCommandBuffer c, uint32_t n, uint32_t ic, uint32_t fi, int32_t vo, uint32_t finst)
 {
 	base_warn(c, "vkCmdDrawIndexed", vo || finst);
 	mark_written(c, 0);
+	struct kw_cmdbuf *cb = CB(c);
+	if (cb->dev->pd->bin_cmds) {
+		uint8_t rec[21];
+		rec[0] = BIN_DRAW_INDEXED;
+		put_u32(rec + 1, n);
+		put_u32(rec + 5, ic);
+		put_u32(rec + 9, fi);
+		put_u32(rec + 13, (uint32_t)vo);
+		put_u32(rec + 17, finst);
+		jb_put(cb_bin(cb), rec, sizeof rec);
+		return;
+	}
 	jb_printf(cmd(c, "vkCmdDrawIndexed"), ",\"indexCount\":%u,\"instanceCount\":%u,\"firstIndex\":%u,\"vertexOffset\":%d,\"firstInstance\":%u}",
 		  n, ic, fi, vo, finst);
 }
@@ -3431,6 +3627,16 @@ static API void CALL kw_vkCmdDrawIndexedIndirect(VkCommandBuffer c, VkBuffer buf
 static API void CALL kw_vkCmdDispatch(VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z)
 {
 	mark_written(c, 1);
+	struct kw_cmdbuf *cb = CB(c);
+	if (cb->dev->pd->bin_cmds) {
+		uint8_t rec[13];
+		rec[0] = BIN_DISPATCH;
+		put_u32(rec + 1, x);
+		put_u32(rec + 5, y);
+		put_u32(rec + 9, z);
+		jb_put(cb_bin(cb), rec, sizeof rec);
+		return;
+	}
 	struct jb *b = cmd(c, "vkCmdDispatch");
 	JU(b, ",\"groupCountX\":", x);
 	JU(b, ",\"groupCountY\":", y);
@@ -3446,6 +3652,26 @@ static API void CALL kw_vkCmdDispatchIndirect(VkCommandBuffer c, VkBuffer buf, V
 
 static API void CALL kw_vkCmdCopyBuffer(VkCommandBuffer c, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy *r)
 {
+	struct kw_cmdbuf *cb = CB(c);
+	if (cb->dev->pd->bin_cmds) {
+		struct jb *out = cb_bin(cb);
+		uint8_t hdr[13];
+		hdr[0] = BIN_COPY_BUFFER;
+		put_u32(hdr + 1, BUFID(src));
+		put_u32(hdr + 5, BUFID(dst));
+		put_u32(hdr + 9, n);
+		jb_put(out, hdr, sizeof hdr);
+		for (uint32_t i = 0; i < n; i++) {
+			uint8_t item[24];
+			put_u64(item + 0, r[i].srcOffset);
+			put_u64(item + 8, r[i].dstOffset);
+			put_u64(item + 16, r[i].size);
+			jb_put(out, item, sizeof item);
+			cb_written_range(cb, HANDLE(struct kw_buffer, dst), r[i].dstOffset, r[i].dstOffset + r[i].size);
+			cb_read_range(cb, HANDLE(struct kw_buffer, src), r[i].srcOffset, r[i].srcOffset + r[i].size);
+		}
+		return;
+	}
 	struct jb *b = cmd(c, "vkCmdCopyBuffer");
 	JU(b, ",\"srcBuffer\":", BUFID(src));
 	JU(b, ",\"dstBuffer\":", BUFID(dst));
@@ -3458,8 +3684,8 @@ static API void CALL kw_vkCmdCopyBuffer(VkCommandBuffer c, VkBuffer src, VkBuffe
 		JU(b, ",\"size\":", r[i].size);
 		JS(b, "}");
 		/* the host writes exactly [dstOffset, dstOffset + size) */
-		cb_written_range(CB(c), HANDLE(struct kw_buffer, dst), r[i].dstOffset, r[i].dstOffset + r[i].size);
-		cb_read_range(CB(c), HANDLE(struct kw_buffer, src), r[i].srcOffset, r[i].srcOffset + r[i].size);
+		cb_written_range(cb, HANDLE(struct kw_buffer, dst), r[i].dstOffset, r[i].dstOffset + r[i].size);
+		cb_read_range(cb, HANDLE(struct kw_buffer, src), r[i].srcOffset, r[i].srcOffset + r[i].size);
 	}
 	JS(b, "]}");
 }
@@ -3549,20 +3775,44 @@ static API void CALL kw_vkCmdCopyImageToBuffer(VkCommandBuffer c, VkImage src, V
 
 static API void CALL kw_vkCmdUpdateBuffer(VkCommandBuffer c, VkBuffer dst, VkDeviceSize off, VkDeviceSize size, const void *data)
 {
-	struct jb *b = cmd(c, "vkCmdUpdateBuffer");
-	jb_printf(b, ",\"dstBuffer\":%u,\"dstOffset\":%llu,\"data\":", BUFID(dst), (unsigned long long)off);
-	j_bytes(b, data, size);
-	JS(b, "}");
-	cb_written_range(CB(c), HANDLE(struct kw_buffer, dst), off, off + size);
+	struct kw_cmdbuf *cb = CB(c);
+	if (cb->dev->pd->bin_cmds && size <= 0xffffffffULL) {
+		struct jb *out = cb_bin(cb);
+		uint8_t hdr[17];
+		hdr[0] = BIN_UPDATE_BUFFER;
+		put_u32(hdr + 1, BUFID(dst));
+		put_u64(hdr + 5, off);
+		put_u32(hdr + 13, (uint32_t)size);
+		jb_put(out, hdr, sizeof hdr);
+		if (size)
+			jb_put(out, data, (size_t)size);
+	} else {
+		struct jb *b = cmd(c, "vkCmdUpdateBuffer");
+		jb_printf(b, ",\"dstBuffer\":%u,\"dstOffset\":%llu,\"data\":", BUFID(dst), (unsigned long long)off);
+		j_bytes(b, data, size);
+		JS(b, "}");
+	}
+	cb_written_range(cb, HANDLE(struct kw_buffer, dst), off, off + size);
 }
 
 static API void CALL kw_vkCmdFillBuffer(VkCommandBuffer c, VkBuffer dst, VkDeviceSize off, VkDeviceSize size, uint32_t data)
 {
-	struct jb *b = cmd(c, "vkCmdFillBuffer");
-	jb_printf(b, ",\"dstBuffer\":%u,\"dstOffset\":%llu,\"size\":", BUFID(dst), (unsigned long long)off);
-	j_size(b, size);
-	jb_printf(b, ",\"data\":%u}", data);
-	cb_written_range(CB(c), HANDLE(struct kw_buffer, dst), off, size == VK_WHOLE_SIZE || size > KW_WHOLE - off ? KW_WHOLE : off + size);
+	struct kw_cmdbuf *cb = CB(c);
+	if (cb->dev->pd->bin_cmds) {
+		uint8_t rec[25];
+		rec[0] = BIN_FILL_BUFFER;
+		put_u32(rec + 1, BUFID(dst));
+		put_u64(rec + 5, off);
+		put_u64(rec + 13, size);
+		put_u32(rec + 21, data);
+		jb_put(cb_bin(cb), rec, sizeof rec);
+	} else {
+		struct jb *b = cmd(c, "vkCmdFillBuffer");
+		jb_printf(b, ",\"dstBuffer\":%u,\"dstOffset\":%llu,\"size\":", BUFID(dst), (unsigned long long)off);
+		j_size(b, size);
+		jb_printf(b, ",\"data\":%u}", data);
+	}
+	cb_written_range(cb, HANDLE(struct kw_buffer, dst), off, size == VK_WHOLE_SIZE || size > KW_WHOLE - off ? KW_WHOLE : off + size);
 }
 
 static void j_ranges(struct jb *b, const VkImageSubresourceRange *r, uint32_t n)
@@ -3634,6 +3884,18 @@ static API void CALL kw_vkCmdResolveImage(VkCommandBuffer c, VkImage src, VkImag
 
 static API void CALL kw_vkCmdPushConstants(VkCommandBuffer c, VkPipelineLayout l, VkShaderStageFlags st, uint32_t off, uint32_t size, const void *v)
 {
+	struct kw_cmdbuf *cb = CB(c);
+	if (cb->dev->pd->bin_cmds) {
+		struct jb *out = cb_bin(cb);
+		uint8_t hdr[9];
+		hdr[0] = BIN_PUSH_CONSTANTS;
+		put_u32(hdr + 1, off);
+		put_u32(hdr + 5, size);
+		jb_put(out, hdr, sizeof hdr);
+		if (size)
+			jb_put(out, v, size);
+		return;
+	}
 	struct jb *b = cmd(c, "vkCmdPushConstants");
 	JU(b, ",\"layout\":", OID(l));
 	JU(b, ",\"stageFlags\":", st);
@@ -3647,13 +3909,18 @@ static void cb_evop(struct kw_cmdbuf *cb, struct kw_event *ev, int set);
 static API void CALL kw_vkCmdExecuteCommands(VkCommandBuffer c, uint32_t n, const VkCommandBuffer *cbs)
 {
 	struct kw_cmdbuf *p = CB(c);
+	int bin = p->dev->pd->bin_cmds;
+	if (bin)
+		cb_flush_jtmp(p);
 	for (uint32_t i = 0; i < n; i++) {
 		struct kw_cmdbuf *s = CB(cbs[i]);
+		if (bin)
+			cb_flush_jtmp(s);
 		for (size_t k = 0; k < s->nevops; k++)
 			cb_evop(p, s->evops[k].ev, s->evops[k].set);
 		if (!s->cmds.n)
 			continue;
-		if (p->cmds.n)
+		if (!bin && p->cmds.n)
 			JS(&p->cmds, ",");
 		jb_put(&p->cmds, s->cmds.p, s->cmds.n);
 		for (size_t k = 0; k < s->nwritten; k++)
@@ -3860,23 +4127,50 @@ static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint3
 	kw_stats.flush_ns += kw_now() - t0;
 	t0 = kw_now();
 	struct jb j = {0};
-	JS(&j, "{\"op\":\"vkQueueSubmit\",\"cmds\":[");
-	int any = 0;
+	struct jb bin_buf = {0};
+	const void *bin_ptr = NULL;
+	size_t bin_len = 0;
 	int writes_mapped = 0; /* the GPU may write host-visible memory (the lists hold no device-only buffer) */
-	for (uint32_t k = 0; k < ncb; k++) {
-		struct kw_cmdbuf *cb = cbs[k];
-		if (cb->cmds.n) {
-			if (any)
-				JS(&j, ",");
-			jb_put(&j, cb->cmds.p, cb->cmds.n);
-			any = 1;
+	if (d->pd->bin_cmds) {
+		JS(&j, "{\"op\":\"vkQueueSubmit\",\"bin\":1}");
+		if (ncb == 1) {
+			cb_flush_jtmp(cbs[0]);
+			bin_ptr = cbs[0]->cmds.p;
+			bin_len = cbs[0]->cmds.n;
+		} else {
+			for (uint32_t k = 0; k < ncb; k++) {
+				cb_flush_jtmp(cbs[k]);
+				if (cbs[k]->cmds.n)
+					jb_put(&bin_buf, cbs[k]->cmds.p, cbs[k]->cmds.n);
+			}
+			bin_ptr = bin_buf.p;
+			bin_len = bin_buf.n;
 		}
-		for (size_t w = 0; w < cb->nwritten; w++)
-			for (int q = 0; q < cb->written[w].r.n; q++)
-				kw_ranges_add(&cb->written[w].buf->dirty, cb->written[w].r.lo[q], cb->written[w].r.hi[q]);
-		writes_mapped |= cb->nwritten > 0;
+		for (uint32_t k = 0; k < ncb; k++) {
+			struct kw_cmdbuf *cb = cbs[k];
+			for (size_t w = 0; w < cb->nwritten; w++)
+				for (int q = 0; q < cb->written[w].r.n; q++)
+					kw_ranges_add(&cb->written[w].buf->dirty, cb->written[w].r.lo[q], cb->written[w].r.hi[q]);
+			writes_mapped |= cb->nwritten > 0;
+		}
+	} else {
+		JS(&j, "{\"op\":\"vkQueueSubmit\",\"cmds\":[");
+		int any = 0;
+		for (uint32_t k = 0; k < ncb; k++) {
+			struct kw_cmdbuf *cb = cbs[k];
+			if (cb->cmds.n) {
+				if (any)
+					JS(&j, ",");
+				jb_put(&j, cb->cmds.p, cb->cmds.n);
+				any = 1;
+			}
+			for (size_t w = 0; w < cb->nwritten; w++)
+				for (int q = 0; q < cb->written[w].r.n; q++)
+					kw_ranges_add(&cb->written[w].buf->dirty, cb->written[w].r.lo[q], cb->written[w].r.hi[q]);
+			writes_mapped |= cb->nwritten > 0;
+		}
+		JS(&j, "]}");
 	}
-	JS(&j, "]}");
 	uint64_t seq = ++d->seq;
 	/* the rule fences have (vk/PROTOCOL.md, Amendments, "Fences at
 	 * submit"): what may write memory the app can read is done at its reply */
@@ -3887,17 +4181,17 @@ static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint3
 	if (f && slow) {
 		f->signaled = 0;
 		f->polls = 0;
-		f->r = link_send(d->link, &j, NULL, 0, 1);
+		f->r = link_send(d->link, &j, bin_ptr, bin_len, 1);
 	} else if (f) {
 		/* nothing the app can read changes: the fence signals now (mapped
 		 * memory that earlier work wrote is read back after the wait by
 		 * requests the host answers in order, after this work, once its
 		 * validation is known) */
-		fast = link_send(d->link, &j, NULL, 0, 1);
+		fast = link_send(d->link, &j, bin_ptr, bin_len, 1);
 		f->r = 0;
 		f->signaled = 1;
 	} else {
-		link_send(d->link, &j, NULL, 0, 0);
+		link_send(d->link, &j, bin_ptr, bin_len, 0);
 	}
 	if (e) {
 		e->seq = seq;
@@ -3942,9 +4236,10 @@ static void submit_send(struct kw_device *d, struct kw_cmdbuf *const *cbs, uint3
 		pthread_cond_broadcast(&sem_cv);
 		pthread_mutex_unlock(&sem_mu);
 	}
-	kw_stats.submit_json += j.n;
+	kw_stats.submit_json += j.n + bin_len;
 	kw_stats.submits++;
 	jb_free(&j);
+	jb_free(&bin_buf);
 	kw_stats.submit_ns += kw_now() - t0;
 }
 

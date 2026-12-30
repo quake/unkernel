@@ -73,7 +73,7 @@ const NO_VARIANT_CHANGE = new Set([
 
 function scanSize(cmds: any[]): number {
 	let n = 0;
-	const len = (a: any) => (Array.isArray(a) ? a.length : 1);
+	const len = (a: any) => (Array.isArray(a) || a instanceof Uint8Array ? a.length : 1);
 	for (const k of cmds) {
 		switch (k?.c) {
 			case "vkCmdDraw":
@@ -1834,7 +1834,7 @@ class Exec {
 				break;
 			}
 			case "vkCmdPushConstants": {
-				const v: number[] = k.values || [];
+				const v: Uint8Array | number[] = k.values || [];
 				const off = k.offset || 0;
 				if (off + v.length > 256) throw new Error("push constants past 256 bytes");
 				this.push.set(v, off);
@@ -1966,11 +1966,11 @@ class Exec {
 				break;
 			case "vkCmdUpdateBuffer": {
 				this.outside();
-				const data = Uint8Array.from(k.data || []);
+				const data = k.data instanceof Uint8Array ? k.data : Uint8Array.from(k.data || []);
 				const size = (data.length + 3) & ~3;
-				const padded = new Uint8Array(size);
-				padded.set(data);
-				const off = this.up.alloc(padded, 4);
+				const off = this.up.alloc(size, 4);
+				this.up.map.set(data, off);
+				if (size > data.length) this.up.map.fill(0, off + data.length, off + size);
 				this.enc.copyBufferToBuffer(this.up.buf, off, this.buffer(k.dstBuffer).buf, k.dstOffset || 0, size);
 				break;
 			}
@@ -1992,6 +1992,216 @@ class Exec {
 				throw new Error("unsupported command");
 		}
 	}
+}
+
+const binDec = new TextDecoder();
+
+/** Decode a binary vkQueueSubmit command stream (hello.binCmds) into command objects. */
+export function decodeBinCmds(bin: Uint8Array): any[] {
+	const cmds: any[] = [];
+	const len = bin.byteLength;
+	if (!len) return cmds;
+	const dv = new DataView(bin.buffer, bin.byteOffset, len);
+	let p = 0;
+	const need = (n: number) => {
+		if (p + n > len) throw new VkDeviceLost("truncated binary command buffer");
+	};
+	const u64 = (): number => {
+		const lo = dv.getUint32(p, true);
+		const hi = dv.getUint32(p + 4, true);
+		p += 8;
+		return lo + hi * 4294967296;
+	};
+	while (p < len) {
+		const op = bin[p++];
+		switch (op) {
+			case 0: { // BIN_JSON
+				need(4);
+				const n = dv.getUint32(p, true);
+				p += 4;
+				need(n);
+				cmds.push(JSON.parse(binDec.decode(bin.subarray(p, p + n))));
+				p += n;
+				break;
+			}
+			case 1: { // BIN_BIND_PIPELINE
+				need(5);
+				const pipelineBindPoint = bin[p++];
+				const pipeline = dv.getUint32(p, true);
+				p += 4;
+				cmds.push({ c: "vkCmdBindPipeline", pipelineBindPoint, pipeline });
+				break;
+			}
+			case 2: { // BIN_BIND_DSETS
+				need(13);
+				const pipelineBindPoint = bin[p++];
+				const firstSet = dv.getUint32(p, true);
+				const nSets = dv.getUint32(p + 4, true);
+				const nDyn = dv.getUint32(p + 8, true);
+				p += 12;
+				need((nSets + nDyn) * 4);
+				const descriptorSets = new Array<number>(nSets);
+				for (let i = 0; i < nSets; i++) {
+					descriptorSets[i] = dv.getUint32(p, true);
+					p += 4;
+				}
+				const dynamicOffsets = new Array<number>(nDyn);
+				for (let i = 0; i < nDyn; i++) {
+					dynamicOffsets[i] = dv.getUint32(p, true);
+					p += 4;
+				}
+				cmds.push({ c: "vkCmdBindDescriptorSets", pipelineBindPoint, firstSet, descriptorSets, dynamicOffsets });
+				break;
+			}
+			case 3: { // BIN_PUSH_CONSTANTS
+				need(8);
+				const offset = dv.getUint32(p, true);
+				const size = dv.getUint32(p + 4, true);
+				p += 8;
+				need(size);
+				cmds.push({ c: "vkCmdPushConstants", offset, values: bin.subarray(p, p + size) });
+				p += size;
+				break;
+			}
+			case 4: { // BIN_DISPATCH
+				need(12);
+				const groupCountX = dv.getUint32(p, true);
+				const groupCountY = dv.getUint32(p + 4, true);
+				const groupCountZ = dv.getUint32(p + 8, true);
+				p += 12;
+				cmds.push({ c: "vkCmdDispatch", groupCountX, groupCountY, groupCountZ });
+				break;
+			}
+			case 5: { // BIN_DRAW
+				need(16);
+				const vertexCount = dv.getUint32(p, true);
+				const instanceCount = dv.getUint32(p + 4, true);
+				const firstVertex = dv.getUint32(p + 8, true);
+				const firstInstance = dv.getUint32(p + 12, true);
+				p += 16;
+				cmds.push({ c: "vkCmdDraw", vertexCount, instanceCount, firstVertex, firstInstance });
+				break;
+			}
+			case 6: { // BIN_DRAW_INDEXED
+				need(20);
+				const indexCount = dv.getUint32(p, true);
+				const instanceCount = dv.getUint32(p + 4, true);
+				const firstIndex = dv.getUint32(p + 8, true);
+				const vertexOffset = dv.getInt32(p + 12, true);
+				const firstInstance = dv.getUint32(p + 16, true);
+				p += 20;
+				cmds.push({ c: "vkCmdDrawIndexed", indexCount, instanceCount, firstIndex, vertexOffset, firstInstance });
+				break;
+			}
+			case 7: { // BIN_COPY_BUFFER
+				need(12);
+				const srcBuffer = dv.getUint32(p, true);
+				const dstBuffer = dv.getUint32(p + 4, true);
+				const n = dv.getUint32(p + 8, true);
+				p += 12;
+				need(n * 24);
+				const regions = new Array<any>(n);
+				for (let i = 0; i < n; i++) {
+					regions[i] = { srcOffset: u64(), dstOffset: u64(), size: u64() };
+				}
+				cmds.push({ c: "vkCmdCopyBuffer", srcBuffer, dstBuffer, regions });
+				break;
+			}
+			case 8: { // BIN_UPDATE_BUFFER
+				need(16);
+				const dstBuffer = dv.getUint32(p, true);
+				p += 4;
+				const dstOffset = u64();
+				const size = dv.getUint32(p, true);
+				p += 4;
+				need(size);
+				cmds.push({ c: "vkCmdUpdateBuffer", dstBuffer, dstOffset, data: bin.subarray(p, p + size) });
+				p += size;
+				break;
+			}
+			case 9: { // BIN_FILL_BUFFER
+				need(24);
+				const dstBuffer = dv.getUint32(p, true);
+				p += 4;
+				const dstOffset = u64();
+				const size = u64();
+				const data = dv.getUint32(p, true);
+				p += 4;
+				cmds.push({ c: "vkCmdFillBuffer", dstBuffer, dstOffset, size, data });
+				break;
+			}
+			case 10: { // BIN_BIND_VERTEX_BUFFERS
+				need(8);
+				const firstBinding = dv.getUint32(p, true);
+				const n = dv.getUint32(p + 4, true);
+				p += 8;
+				need(n * 12);
+				const buffers = new Array<number>(n);
+				const offsets = new Array<number>(n);
+				for (let i = 0; i < n; i++) {
+					buffers[i] = dv.getUint32(p, true);
+					p += 4;
+					offsets[i] = u64();
+				}
+				cmds.push({ c: "vkCmdBindVertexBuffers", firstBinding, buffers, offsets });
+				break;
+			}
+			case 11: { // BIN_BIND_INDEX_BUFFER
+				need(16);
+				const buffer = dv.getUint32(p, true);
+				p += 4;
+				const offset = u64();
+				const indexType = dv.getUint32(p, true);
+				p += 4;
+				cmds.push({ c: "vkCmdBindIndexBuffer", buffer, offset, indexType });
+				break;
+			}
+			case 12: { // BIN_SET_VIEWPORT
+				need(8);
+				const firstViewport = dv.getUint32(p, true);
+				const n = dv.getUint32(p + 4, true);
+				p += 8;
+				need(n * 24);
+				const viewports = new Array<any>(n);
+				for (let i = 0; i < n; i++) {
+					viewports[i] = {
+						x: dv.getFloat32(p, true),
+						y: dv.getFloat32(p + 4, true),
+						width: dv.getFloat32(p + 8, true),
+						height: dv.getFloat32(p + 12, true),
+						minDepth: dv.getFloat32(p + 16, true),
+						maxDepth: dv.getFloat32(p + 20, true),
+					};
+					p += 24;
+				}
+				cmds.push({ c: "vkCmdSetViewport", firstViewport, viewports });
+				break;
+			}
+			case 13: { // BIN_SET_SCISSOR
+				need(8);
+				const firstScissor = dv.getUint32(p, true);
+				const n = dv.getUint32(p + 4, true);
+				p += 8;
+				need(n * 16);
+				const scissors = new Array<any>(n);
+				for (let i = 0; i < n; i++) {
+					scissors[i] = {
+						offset: { x: dv.getInt32(p, true), y: dv.getInt32(p + 4, true) },
+						extent: { width: dv.getUint32(p + 8, true), height: dv.getUint32(p + 12, true) },
+					};
+					p += 16;
+				}
+				cmds.push({ c: "vkCmdSetScissor", firstScissor, scissors });
+				break;
+			}
+			case 14: // BIN_END_RENDER_PASS
+				cmds.push({ c: "vkCmdEndRenderPass" });
+				break;
+			default:
+				throw new VkDeviceLost(`unknown binary command opcode ${op}`);
+		}
+	}
+	return cmds;
 }
 
 /**

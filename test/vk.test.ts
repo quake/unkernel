@@ -13,7 +13,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { Conn, frame, readTexture, type VkRenderer } from "../js/core/vk-host.ts";
+import { Conn, frame, readTexture, VkDeviceLost, type VkRenderer } from "../js/core/vk-host.ts";
+import { decodeBinCmds } from "../js/core/vk-exec.ts";
 import { loadVkShader } from "../js/core/vk-shader.ts";
 import { prepareVk, startVk, VK_PORT, type VkGpuDevice, type VkModules } from "../js/core/vk.ts";
 import type { Vsock, VsockConnection } from "../js/core/vsock.ts";
@@ -289,4 +290,177 @@ test("Conn.feed: frames in any chunking give the same messages, with pointer pre
 		await c.chain;
 		assert.deepEqual(got, want, `chunks of ${size} bytes`);
 	}
+});
+
+test("decodeBinCmds: all binary opcodes, zero-copy payloads, signed fields and errors", () => {
+	const chunks: Uint8Array[] = [];
+	const push = (n: number, fill: (dv: DataView, u8: Uint8Array) => void) => {
+		const b = new Uint8Array(n);
+		fill(new DataView(b.buffer), b);
+		chunks.push(b);
+	};
+	const u64 = (dv: DataView, off: number, v: bigint) => {
+		dv.setUint32(off, Number(v & 0xffffffffn), true);
+		dv.setUint32(off + 4, Number(v >> 32n), true);
+	};
+	// 0: BIN_JSON
+	const jBytes = new TextEncoder().encode('{"c":"vkCmdPipelineBarrier","srcStageMask":1}');
+	push(5 + jBytes.length, (dv, b) => {
+		b[0] = 0;
+		dv.setUint32(1, jBytes.length, true);
+		b.set(jBytes, 5);
+	});
+	// 1: BIN_BIND_PIPELINE
+	push(6, (dv, b) => {
+		b[0] = 1;
+		b[1] = 1;
+		dv.setUint32(2, 42, true);
+	});
+	// 2: BIN_BIND_DSETS
+	push(14 + 3 * 4, (dv, b) => {
+		b[0] = 2;
+		b[1] = 0;
+		dv.setUint32(2, 1, true);
+		dv.setUint32(6, 2, true);
+		dv.setUint32(10, 1, true);
+		dv.setUint32(14, 10, true);
+		dv.setUint32(18, 11, true);
+		dv.setUint32(22, 256, true);
+	});
+	// 3: BIN_PUSH_CONSTANTS
+	push(9 + 4, (dv, b) => {
+		b[0] = 3;
+		dv.setUint32(1, 16, true);
+		dv.setUint32(5, 4, true);
+		b.set([0xde, 0xad, 0xbe, 0xef], 9);
+	});
+	// 4: BIN_DISPATCH
+	push(13, (dv, b) => {
+		b[0] = 4;
+		dv.setUint32(1, 8, true);
+		dv.setUint32(5, 4, true);
+		dv.setUint32(9, 2, true);
+	});
+	// 5: BIN_DRAW
+	push(17, (dv, b) => {
+		b[0] = 5;
+		dv.setUint32(1, 3, true);
+		dv.setUint32(5, 1, true);
+		dv.setUint32(9, 0, true);
+		dv.setUint32(13, 2, true);
+	});
+	// 6: BIN_DRAW_INDEXED (negative vertexOffset)
+	push(21, (dv, b) => {
+		b[0] = 6;
+		dv.setUint32(1, 36, true);
+		dv.setUint32(5, 2, true);
+		dv.setUint32(9, 6, true);
+		dv.setInt32(13, -12, true);
+		dv.setUint32(17, 4, true);
+	});
+	// 7: BIN_COPY_BUFFER
+	push(13 + 24, (dv, b) => {
+		b[0] = 7;
+		dv.setUint32(1, 7, true);
+		dv.setUint32(5, 8, true);
+		dv.setUint32(9, 1, true);
+		u64(dv, 13, 64n);
+		u64(dv, 21, 128n);
+		u64(dv, 29, 1024n);
+	});
+	// 8: BIN_UPDATE_BUFFER
+	push(17 + 4, (dv, b) => {
+		b[0] = 8;
+		dv.setUint32(1, 9, true);
+		u64(dv, 5, 32n);
+		dv.setUint32(13, 4, true);
+		b.set([1, 2, 3, 4], 17);
+	});
+	// 9: BIN_FILL_BUFFER (VK_WHOLE_SIZE)
+	push(25, (dv, b) => {
+		b[0] = 9;
+		dv.setUint32(1, 9, true);
+		u64(dv, 5, 0n);
+		u64(dv, 13, 0xffffffffffffffffn);
+		dv.setUint32(21, 0x12345678, true);
+	});
+	// 10: BIN_BIND_VERTEX_BUFFERS
+	push(9 + 12, (dv, b) => {
+		b[0] = 10;
+		dv.setUint32(1, 0, true);
+		dv.setUint32(5, 1, true);
+		dv.setUint32(9, 5, true);
+		u64(dv, 13, 4096n);
+	});
+	// 11: BIN_BIND_INDEX_BUFFER
+	push(17, (dv, b) => {
+		b[0] = 11;
+		dv.setUint32(1, 6, true);
+		u64(dv, 5, 16n);
+		dv.setUint32(13, 1, true);
+	});
+	// 12: BIN_SET_VIEWPORT (negative height for VK_KHR_maintenance1)
+	push(9 + 24, (dv, b) => {
+		b[0] = 12;
+		dv.setUint32(1, 0, true);
+		dv.setUint32(5, 1, true);
+		dv.setFloat32(9, 0, true);
+		dv.setFloat32(13, 480, true);
+		dv.setFloat32(17, 640, true);
+		dv.setFloat32(21, -480, true);
+		dv.setFloat32(25, 0, true);
+		dv.setFloat32(29, 1, true);
+	});
+	// 13: BIN_SET_SCISSOR (negative x/y)
+	push(9 + 16, (dv, b) => {
+		b[0] = 13;
+		dv.setUint32(1, 0, true);
+		dv.setUint32(5, 1, true);
+		dv.setInt32(9, -4, true);
+		dv.setInt32(13, -8, true);
+		dv.setUint32(17, 640, true);
+		dv.setUint32(21, 480, true);
+	});
+	// 14: BIN_END_RENDER_PASS
+	push(1, (_dv, b) => {
+		b[0] = 14;
+	});
+
+	// Decode from a subarray with a non-zero byteOffset to exercise DataView/subarray indexing.
+	const packed = Buffer.concat([Buffer.from([0xaa, 0xbb, 0xcc]), ...chunks]);
+	const view = new Uint8Array(packed.buffer, packed.byteOffset + 3, packed.byteLength - 3);
+	const cmds = decodeBinCmds(view);
+	assert.equal(cmds.length, 15);
+	assert.deepEqual(cmds[0], { c: "vkCmdPipelineBarrier", srcStageMask: 1 });
+	assert.deepEqual(cmds[1], { c: "vkCmdBindPipeline", pipelineBindPoint: 1, pipeline: 42 });
+	assert.deepEqual(cmds[2], { c: "vkCmdBindDescriptorSets", pipelineBindPoint: 0, firstSet: 1, descriptorSets: [10, 11], dynamicOffsets: [256] });
+	assert.equal(cmds[3].c, "vkCmdPushConstants");
+	assert.equal(cmds[3].offset, 16);
+	assert.ok(cmds[3].values instanceof Uint8Array);
+	assert.equal(cmds[3].values.buffer, view.buffer, "zero-copy subarray for push constants");
+	assert.deepEqual([...cmds[3].values], [0xde, 0xad, 0xbe, 0xef]);
+	assert.deepEqual(cmds[4], { c: "vkCmdDispatch", groupCountX: 8, groupCountY: 4, groupCountZ: 2 });
+	assert.deepEqual(cmds[5], { c: "vkCmdDraw", vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 2 });
+	assert.deepEqual(cmds[6], { c: "vkCmdDrawIndexed", indexCount: 36, instanceCount: 2, firstIndex: 6, vertexOffset: -12, firstInstance: 4 });
+	assert.deepEqual(cmds[7], { c: "vkCmdCopyBuffer", srcBuffer: 7, dstBuffer: 8, regions: [{ srcOffset: 64, dstOffset: 128, size: 1024 }] });
+	assert.equal(cmds[8].c, "vkCmdUpdateBuffer");
+	assert.equal(cmds[8].dstBuffer, 9);
+	assert.equal(cmds[8].dstOffset, 32);
+	assert.ok(cmds[8].data instanceof Uint8Array);
+	assert.equal(cmds[8].data.buffer, view.buffer, "zero-copy subarray for update buffer");
+	assert.deepEqual([...cmds[8].data], [1, 2, 3, 4]);
+	assert.equal(cmds[9].c, "vkCmdFillBuffer");
+	assert.equal(cmds[9].dstBuffer, 9);
+	assert.equal(cmds[9].dstOffset, 0);
+	assert.ok(cmds[9].size >= 2 ** 52, "VK_WHOLE_SIZE decodes as whole");
+	assert.equal(cmds[9].data, 0x12345678);
+	assert.deepEqual(cmds[10], { c: "vkCmdBindVertexBuffers", firstBinding: 0, buffers: [5], offsets: [4096] });
+	assert.deepEqual(cmds[11], { c: "vkCmdBindIndexBuffer", buffer: 6, offset: 16, indexType: 1 });
+	assert.deepEqual(cmds[12], { c: "vkCmdSetViewport", firstViewport: 0, viewports: [{ x: 0, y: 480, width: 640, height: -480, minDepth: 0, maxDepth: 1 }] });
+	assert.deepEqual(cmds[13], { c: "vkCmdSetScissor", firstScissor: 0, scissors: [{ offset: { x: -4, y: -8 }, extent: { width: 640, height: 480 } }] });
+	assert.deepEqual(cmds[14], { c: "vkCmdEndRenderPass" });
+
+	assert.deepEqual(decodeBinCmds(new Uint8Array(0)), []);
+	assert.throws(() => decodeBinCmds(new Uint8Array([4, 1, 0, 0])), VkDeviceLost);
+	assert.throws(() => decodeBinCmds(new Uint8Array([99])), VkDeviceLost);
 });

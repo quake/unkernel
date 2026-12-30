@@ -19,7 +19,7 @@
 // for WGSL compilation and pipeline validation (pipelineCheck).
 
 import { formatTable, formatCaps, attachInfo, CAP_FILTER, CAP_STORAGE, CAP_LINEAR, CAP_ONE_SAMPLE, vkFormat, texFormatInfo, hasDepth, hasStencil, srgbTwin, texelFormat, texelTable, TEXEL_UNIFORM, TEXEL_STORAGE, type VkFormatInfo } from "./vk-formats.ts";
-import { runSubmit, resolveQueries } from "./vk-exec.ts";
+import { runSubmit, decodeBinCmds, resolveQueries } from "./vk-exec.ts";
 import { layerInputs, passThroughLayer, vertexLayer } from "./vk-layer.ts";
 
 // The translator's interface (js/core/vk-shader.ts), restated so this
@@ -1979,6 +1979,7 @@ const handlers: Record<string, Handler> = {
 				subgroupSize: c.subgroupSize,
 				// vertex stages may write gl_Layer (vk/PROTOCOL.md, Amendments, "Layer from the vertex stage")
 				vertexLayer: 1,
+				binCmds: 1,
 				...(c.token ? { external: { token: c.token } } : {}),
 			},
 		};
@@ -2520,7 +2521,7 @@ const handlers: Record<string, Handler> = {
 		return undefined;
 	},
 
-	vkQueueSubmit(c, msg) {
+	vkQueueSubmit(c, msg, bin) {
 		c.stats.submits++;
 		// a command the host cannot encode throws VkDeviceLost (nothing of the
 		// submit runs); a WebGPU validation error drops the whole submit: both
@@ -2528,7 +2529,7 @@ const handlers: Record<string, Handler> = {
 		c.dev.pushErrorScope("validation");
 		let done: Promise<void>;
 		try {
-			done = runSubmit(c, msg.cmds || []);
+			done = runSubmit(c, msg.bin ? decodeBinCmds(bin) : (msg.cmds || []));
 		} finally {
 			const scope = c.dev.popErrorScope();
 			c.checked = scope.then(

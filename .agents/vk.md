@@ -21,7 +21,9 @@ app -> Vulkan loader (Debian libvulkan1) -> /usr/lib/kw/libvulkan_kw.so (vk/icd)
   host-visible coherent, cached one with a malloc'd shadow; Device memory below),
   fences, semaphores, command recording and
   presentation are guest-side; every other object is made on the host by a
-  message. Command buffers go as JSON at submit; host-visible memory is
+  message. Command buffers go as a binary stream when the host's hello
+  advertises `binCmds: 1` (falling back to JSON, or with `KWVK_BIN_CMDS=0`);
+  host-visible memory is
   diffed and sent before each submit, over the ranges the submit's commands
   may read or write (vk/PROTOCOL.md, Amendments, "Submit flush"); the ranges of mapped buffers that
   submitted work may write (copy regions, storage buffers and storage
