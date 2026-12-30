@@ -128,21 +128,48 @@ pub fn usage(o: Op) Use {
     if (o.h == .vec_m) {
         const x = ops.vecMemScratch(o);
         const u = usage(ops.vecMemOp(o, x));
-        return jit.mem.memAddrUse(o).with(.{ .read = u.read, .write = u.write, .vread = u.vread & ~cm.vbit(x), .vwrite = u.vwrite, .flags_read = u.flags_read, .flags_write = u.flags_write });
+        return jit.mem.memAddrUse(o).with(.{
+            .read = u.read,
+            .write = u.write,
+            .vread = u.vread & ~cm.vbit(x),
+            .vwrite = u.vwrite,
+            .vhi_read = u.vhi_read & ~cm.vbit(x),
+            .vhi_write = u.vhi_write,
+            .flags_read = u.flags_read,
+            .flags_write = u.flags_write,
+        });
     }
     if (o.h == .vec_x) return xUsage(o);
     if (o.h == .vec_f) return vecf.usage(o);
     if (o.h == .vec_h) return vech.usage(o);
     if (o.h == .fma) {
         const vvvv: u8 = @truncate((o.imm >> 32) & 0xf);
-        if ((o.aux & 0x80) != 0) return jit.mem.memAddrUse(o).with(.{ .vread = cm.vbit(o.d) | cm.vbit(vvvv), .vwrite = cm.vbit(o.d) });
-        return .{ .vread = cm.vbit(o.d) | cm.vbit(vvvv) | cm.vbit(o.e & 0xf), .vwrite = cm.vbit(o.d) };
+        const is_256 = ops.fmaBytes(o) == 32;
+        if ((o.aux & 0x80) != 0) {
+            const vr = cm.vbit(o.d) | cm.vbit(vvvv);
+            return jit.mem.memAddrUse(o).with(.{
+                .vread = vr,
+                .vwrite = cm.vbit(o.d),
+                .vhi_read = if (is_256) vr else 0,
+                .vhi_write = cm.vbit(o.d),
+            });
+        }
+        const vr = cm.vbit(o.d) | cm.vbit(vvvv) | cm.vbit(o.e & 0xf);
+        return .{
+            .vread = vr,
+            .vwrite = cm.vbit(o.d),
+            .vhi_read = if (is_256) vr else 0,
+            .vhi_write = cm.vbit(o.d),
+        };
     }
     const vk: VecKind = @enumFromInt(o.sz & 0x3f);
+    const is_vex = (o.sz & 0x80) != 0;
+    const is_256 = (o.sz & 0x40) != 0;
     const s1: u8 = o.e >> 4;
     const s2: u8 = o.e & 0xf;
-    return switch (vk) {
-        .vzero => .{ .vwrite = 0xffff },
+    if (vk == .vzero) return .{};
+    var u: Use = switch (vk) {
+        .vzero => unreachable,
         .pmovmskb => .{ .write = cm.xbit(o.d), .vread = cm.vbit(s2) },
         .mov_g2x => .{ .read = cm.xbit(s2), .vwrite = cm.vbit(o.d) },
         .mov_x2g => .{ .write = cm.xbit(o.d), .vread = cm.vbit(s2) },
@@ -159,6 +186,10 @@ pub fn usage(o: Op) Use {
             .vwrite = cm.vbit(o.d),
         },
     };
+    const bcast = vk == .vpbroadcastb or vk == .vpbroadcastw or vk == .vpbroadcastd or vk == .vpbroadcastq;
+    if (is_256 and !bcast) u.vhi_read = u.vread;
+    if (is_vex or is_256 or bcast) u.vhi_write = u.vwrite;
+    return u;
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
@@ -1020,12 +1051,32 @@ fn emitKind(e: *Emit, o: Op, at: At, b: Src) void {
             } else storeDst(e, dst, is_vex, false);
         },
         .vzero => {
+            const u = e.use.?.*;
             for (0..16) |i| {
-                cm.k128(e, 0, 0);
-                e.set(cm.vhiLoc(@intCast(i)));
-                if (o.aux != 0) {
+                const bit = cm.vbit(@intCast(i));
+                if ((u.vhi_read | u.vhi_write) & bit != 0) {
                     cm.k128(e, 0, 0);
-                    e.set(cm.vloLoc(@intCast(i)));
+                    e.set(cm.vhiLoc(@intCast(i)));
+                }
+                if (u.vhi_write & bit == 0) {
+                    cm.xAddr(e);
+                    cm.k128(e, 0, 0);
+                    e.vop(cm.S.v128_store);
+                    e.uleb(4);
+                    e.uleb(cm.vhiOff(@intCast(i)));
+                }
+                if (o.aux != 0) {
+                    if ((u.vread | u.vwrite) & bit != 0) {
+                        cm.k128(e, 0, 0);
+                        e.set(cm.vloLoc(@intCast(i)));
+                    }
+                    if (u.vwrite & bit == 0) {
+                        cm.xAddr(e);
+                        cm.k128(e, 0, 0);
+                        e.vop(cm.S.v128_store);
+                        e.uleb(4);
+                        e.uleb(cm.vloOff(@intCast(i)));
+                    }
                 }
             }
         },
@@ -1350,9 +1401,11 @@ const X = struct {
 
 fn xUsage(o: Op) Use {
     const k: ops.VecXKind = @enumFromInt(o.sz & 0x3f);
+    const is_vex = (o.sz & 0x80) != 0;
+    const is_256 = (o.sz & 0x40) != 0;
     const s1: u8 = o.e >> 4;
     const s2: u8 = o.e & 0xf;
-    return switch (k) {
+    var u: Use = switch (k) {
         .pabsb, .pabsw, .pabsd, .pmovx, .pslldq, .psrldq => .{ .vread = cm.vbit(s2), .vwrite = cm.vbit(o.d) },
         .pextr => .{ .write = cm.xbit(o.d), .vread = cm.vbit(s2) },
         .pinsr, .fcvtsi => .{ .read = cm.xbit(s2), .vread = cm.vbit(s1), .vwrite = cm.vbit(o.d) },
@@ -1362,6 +1415,9 @@ fn xUsage(o: Op) Use {
         },
         else => .{ .vread = cm.vbit(s1) | cm.vbit(s2), .vwrite = cm.vbit(o.d) },
     };
+    if (is_256 and k != .pmovx) u.vhi_read = u.vread;
+    if (is_vex or is_256) u.vhi_write = u.vwrite;
+    return u;
 }
 
 fn evenDwords(e: *Emit, l: u32) void {
@@ -2036,10 +2092,17 @@ fn emitFma(e: *Emit, o: Op, at: At) void {
 pub fn callFma(e: *Emit, o: Op, at: At) void {
     const vvvv: u8 = @truncate((o.imm >> 32) & 0xf);
     const is_mem = (o.aux & 0x80) != 0;
+    const is_256 = ops.fmaBytes(o) == 32;
     const rm: u8 = o.e & 0xf;
-    cm.storeV(e, o.d);
-    if (vvvv != o.d) cm.storeV(e, vvvv);
-    if (!is_mem and rm != o.d and rm != vvvv) cm.storeV(e, rm);
+    if (is_256) {
+        cm.storeV(e, o.d);
+        if (vvvv != o.d) cm.storeV(e, vvvv);
+        if (!is_mem and rm != o.d and rm != vvvv) cm.storeV(e, rm);
+    } else {
+        cm.storeVlo(e, o.d);
+        if (vvvv != o.d) cm.storeVlo(e, vvvv);
+        if (!is_mem and rm != o.d and rm != vvvv) cm.storeVlo(e, rm);
+    }
     e.get(jc.l_x);
     e.get(jc.l_cpu);
     const meta: u64 = @as(u64, o.d) | (@as(u64, if (is_mem) 0 else rm) << 4) | (@as(u64, vvvv) << 8) | (((o.imm >> 40) & 0xff) << 16) | (((o.imm >> 48) & 3) << 24) | (@as(u64, @intFromBool(is_mem)) << 26);

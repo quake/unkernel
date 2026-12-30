@@ -37,6 +37,8 @@ pub const Use = struct {
     write: u16 = 0,
     vread: u16 = 0,
     vwrite: u16 = 0,
+    vhi_read: u16 = 0,
+    vhi_write: u16 = 0,
     fs_read: bool = false,
     flags_read: bool = false,
     flags_write: bool = false,
@@ -46,6 +48,8 @@ pub const Use = struct {
         u.write |= x.write;
         u.vread |= x.vread;
         u.vwrite |= x.vwrite;
+        u.vhi_read |= x.vhi_read;
+        u.vhi_write |= x.vhi_write;
         u.fs_read = u.fs_read or x.fs_read;
         u.flags_read = u.flags_read or x.flags_read;
         u.flags_write = u.flags_write or x.flags_write;
@@ -67,6 +71,7 @@ pub const At = struct {
 
 pub const EmitExt = struct {
     locals_at: usize = 0,
+    member: []const Op = &.{},
     /// After a `generic` call: what the interpreter may have written, so
     /// that the locals are stale and memory holds the value (reloaded before
     /// the next op of a family or on any exit).
@@ -159,11 +164,15 @@ pub fn usage(o: Op) Use {
 
 /// The usage of a cross op's decoded op, which it carries (tier.zig crossOp).
 fn crossUse(o: Op) Use {
+    const vr: u16 = @truncate(o.imm >> 32);
+    const vw: u16 = @truncate(o.imm >> 48);
     return .{
         .read = @truncate(o.imm),
         .write = @truncate(o.imm >> 16),
-        .vread = @truncate(o.imm >> 32),
-        .vwrite = @truncate(o.imm >> 48),
+        .vread = vr,
+        .vwrite = vw,
+        .vhi_read = vr,
+        .vhi_write = vw,
         .fs_read = o.d & 1 != 0,
         .flags_read = o.d & 2 != 0,
         .flags_write = o.d & 4 != 0,
@@ -522,8 +531,11 @@ pub fn spill(e: *Emit, u: Use, eff: Effects) void {
     }
     if (e.simd) {
         const v = u.vwrite & (eff.vr | eff.vw) & ~st.v;
+        const vh = u.vhi_write & (eff.vr | eff.vw) & ~st.v;
         for (0..16) |n| {
-            if (v & (@as(u16, 1) << @intCast(n)) != 0) cm.storeV(e, @intCast(n));
+            const bit = cm.vbit(@intCast(n));
+            if (v & bit != 0) cm.storeVlo(e, @intCast(n));
+            if (vh & bit != 0) cm.storeVhi(e, @intCast(n));
         }
     }
     if (u.flags_write and !st.flags and (eff.fr or eff.fw or eff.other)) store(e, W.i64_store, 3, cm.rflags_off, cm.l_rflags);
@@ -536,11 +548,15 @@ fn reload(e: *Emit) void {
     var part: Use = .{
         .read = (use.read | use.write) & st.gpr,
         .vread = (use.vread | use.vwrite) & st.v,
+        .vhi_read = (use.vhi_read | use.vhi_write) & st.v,
         .fs_read = use.fs_read and st.other,
         .flags_read = (use.flags_read or use.flags_write) and st.flags,
     };
-    if (!e.simd) part.vread = 0;
-    loadRegs(e, part);
+    if (!e.simd) {
+        part.vread = 0;
+        part.vhi_read = 0;
+    }
+    loadRegs(e, part, .{});
     if (st.other) vec.invalidateMxcsr(e);
     if (st.v != 0 or st.other) e.x.vec.clearOk(if (st.other) 0xffff else st.v);
 }
@@ -579,6 +595,7 @@ pub fn blockUse(o: []const Op) Use {
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
+    e.x.member = o;
     e.x.stale = .{};
     e.x.raw_off = 0;
     alu.beginMember(e, o);
@@ -749,15 +766,99 @@ fn store(e: *Emit, opc: u8, alignment: u8, byte_off: u64, l: u32) void {
     e.mem(opc, alignment, byte_off);
 }
 
-fn loadRegs(e: *Emit, use: Use) void {
-    const live = use.read | use.write;
+const EntryKills = struct {
+    x: u16 = 0,
+    vlo: u16 = 0,
+    vhi: u16 = 0,
+};
+
+fn memberHasFp(o: []const Op) bool {
+    for (o) |x| {
+        if (fpCheckedOp(x)) return true;
+    }
+    return false;
+}
+
+/// Registers unconditionally overwritten (full width) by the non-exiting
+/// prefix of `o` before any read or possible fault, hand-back, exit or spill.
+fn memberKills(e: *const Emit, b: ?*const Block, o: []const Op, is_self_loop: bool) EntryKills {
+    if (is_self_loop) return .{};
+    if (b) |blk| {
+        if (o.len > 0 and branch.selfLoop(o[o.len - 1], blk)) return .{};
+    }
+    if (e.x.fp_level != 0 and memberHasFp(o)) return .{};
+    var read_x: u16 = 0;
+    var kill_x: u16 = 0;
+    var read_vlo: u16 = 0;
+    var kill_vlo: u16 = 0;
+    var read_vhi: u16 = 0;
+    var kill_vhi: u16 = 0;
+    for (o) |op| {
+        const fam = family(op.h);
+        if (fam == .alu) {
+            if (op.h == .alu_rr) {
+                const opk: u3 = @truncate(op.aux);
+                if ((opk == 5 or opk == 6) and op.sz >= 32 and op.d == op.e) {
+                    // Self-cancelling XOR/SUB (32/64-bit) overwrites all 64 bits without reading.
+                    kill_x |= cm.xbit(op.d) & ~read_x;
+                    continue;
+                }
+            }
+            const u = alu.usage(op);
+            read_x |= u.read;
+            const full_write: u16 = switch (op.h) {
+                .mov_rr, .mov_ri, .movzx_rr, .movsx_rr, .imul_ri => if (op.sz >= 32) u.write else 0,
+                .bit_r => blk: {
+                    const bk: O.BitKind = @enumFromInt(op.aux);
+                    break :blk if (bk == .mulx or (bk != .bswap and op.sz >= 32)) u.write else 0;
+                },
+                else => 0,
+            };
+            kill_x |= full_write & ~read_x;
+        } else if (op.h == .lea_m) {
+            const u = mem.usage(op);
+            read_x |= u.read;
+            if (op.sz >= 32) kill_x |= u.write & ~read_x;
+        } else if (op.h == .vec_op and e.simd) {
+            const vk: O.VecKind = @enumFromInt(op.sz & 0x3f);
+            if (vk == .fp_s) break;
+            const is_vex = (op.sz & 0x80) != 0;
+            const is_256 = (op.sz & 0x40) != 0;
+            if (vk == .vzero) {
+                kill_vhi |= 0xffff & ~read_vhi;
+                if (op.aux != 0) kill_vlo |= 0xffff & ~read_vlo;
+            } else if ((vk == .vxor or ((vk == .psubb or vk == .psubw or vk == .psubd or vk == .psubq) and op.aux == 0)) and (op.e >> 4) == (op.e & 0xf)) {
+                const bit = cm.vbit(op.d);
+                kill_vlo |= bit & ~read_vlo;
+                if (is_vex or is_256) kill_vhi |= bit & ~read_vhi;
+            } else {
+                const u = vec.usage(op);
+                read_x |= u.read;
+                read_vlo |= u.vread;
+                read_vhi |= u.vhi_read;
+                if (u.write != 0 and (vk == .pmovmskb or vk == .mov_x2g)) kill_x |= u.write & ~read_x;
+                kill_vlo |= u.vwrite & ~read_vlo;
+                kill_vhi |= u.vhi_write & ~read_vhi;
+            }
+        } else {
+            break;
+        }
+    }
+    return .{ .x = kill_x, .vlo = kill_vlo, .vhi = kill_vhi };
+}
+
+fn loadRegs(e: *Emit, use: Use, kill: EntryKills) void {
+    const live = (use.read | use.write) & ~kill.x;
     for (0..16) |s| {
         if (live & (@as(u16, 1) << @intCast(s)) != 0) load(e, W.i64_load, 3, cm.gprOff(@intCast(s)), cm.localGpr(@intCast(s)));
     }
     if (e.simd) {
-        const vlive = use.vread | use.vwrite;
+        const vlo = (use.vread | use.vwrite) & ~kill.vlo;
+        const vhi = (use.vhi_read | use.vhi_write) & ~kill.vhi;
         for (0..16) |n| {
-            if (vlive & (@as(u16, 1) << @intCast(n)) != 0) cm.loadV(e, @intCast(n));
+            const bit = cm.vbit(@intCast(n));
+            if (vlo & bit != 0) cm.loadVlo(e, @intCast(n));
+            if (vhi & bit != 0) cm.loadVhi(e, @intCast(n));
         }
     }
     if (use.fs_read) load(e, W.i64_load, 3, cm.fsbase_off, cm.l_fsbase);
@@ -770,7 +871,26 @@ pub fn prologue(e: *Emit, use: Use) void {
         e.op(W.i32_wrap);
         e.set(cm.l_x32);
     }
-    loadRegs(e, use);
+    var kill: EntryKills = .{};
+    if (!e.v2) {
+        if (e.rg) |rg| {
+            kill = .{ .x = 0xffff, .vlo = 0xffff, .vhi = 0xffff };
+            for (0..rg.n) |m| {
+                const blk = rg.block(m);
+                const all = ops(rg.cpu, blk);
+                var u: usize = 0;
+                while (u < all.len and supported(all[u])) u += 1;
+                const mk = memberKills(e, blk, all[0..u], u == all.len and all.len > 0 and branch.selfLoop(all[all.len - 1], blk));
+                kill.x &= mk.x;
+                kill.vlo &= mk.vlo;
+                kill.vhi &= mk.vhi;
+                if (kill.x == 0 and kill.vlo == 0 and kill.vhi == 0) break;
+            }
+        } else {
+            kill = memberKills(e, null, e.x.member, e.self_loop);
+        }
+    }
+    loadRegs(e, use, kill);
 }
 
 pub fn epilogue(e: *Emit, use: Use) void {
@@ -779,7 +899,9 @@ pub fn epilogue(e: *Emit, use: Use) void {
     }
     if (e.simd) {
         for (0..16) |n| {
-            if (use.vwrite & (@as(u16, 1) << @intCast(n)) != 0) cm.storeV(e, @intCast(n));
+            const bit = cm.vbit(@intCast(n));
+            if (use.vwrite & bit != 0) cm.storeVlo(e, @intCast(n));
+            if (use.vhi_write & bit != 0) cm.storeVhi(e, @intCast(n));
         }
     }
     if (use.flags_write) {

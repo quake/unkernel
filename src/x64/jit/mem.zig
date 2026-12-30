@@ -337,12 +337,30 @@ pub fn usage(o: Op) Use {
         .push_r => .{ .read = cm.xbit(o.d) | cm.xbit(state.RSP), .write = cm.xbit(state.RSP), .flags_read = true },
         .push_m => memAddrUse(o).with(.{ .read = cm.xbit(state.RSP), .write = cm.xbit(state.RSP), .flags_read = true }),
         .pop_r => .{ .read = cm.xbit(state.RSP), .write = cm.xbit(state.RSP) | cm.xbit(o.d), .flags_read = true },
-        .load_v => memAddrUse(o).with(.{
-            .vwrite = cm.vbit(o.d),
-            .vread = if ((o.sz & 0x40) != 0) cm.vbit(o.d) else 0,
-            .flags_read = (o.sz & 0x0f) == 4 or (o.sz & 0x0f) == 8,
-        }),
-        .store_v => memAddrUse(o).with(.{ .vread = cm.vbit(o.d), .flags_read = (o.sz & 0x3f) == 4 or (o.sz & 0x3f) == 8 }),
+        .load_v => blk: {
+            const is_vex = (o.sz & 0x80) != 0;
+            const is_256 = (o.sz & 0x3f) == 32;
+            const nsc: u64 = o.sz & 0x0f;
+            const legacy_scalar_op = (nsc == 4 or nsc == 8) and (o.sz & 0x40) != 0;
+            const vbit = cm.vbit(o.d);
+            break :blk memAddrUse(o).with(.{
+                .vwrite = vbit,
+                .vread = if ((o.sz & 0x40) != 0) vbit else 0,
+                .vhi_write = if (!legacy_scalar_op and (is_vex or is_256)) vbit else 0,
+                .flags_read = nsc == 4 or nsc == 8,
+            });
+        },
+        .store_v => blk: {
+            const nsc: u64 = o.sz & 0x3f;
+            const is_256 = nsc == 32;
+            const hi_only = nsc != 4 and nsc != 8 and !is_256 and (o.sz & 0x40) != 0;
+            const vbit = cm.vbit(o.d);
+            break :blk memAddrUse(o).with(.{
+                .vread = if (hi_only) 0 else vbit,
+                .vhi_read = if (is_256 or hi_only) vbit else 0,
+                .flags_read = nsc == 4 or nsc == 8,
+            });
+        },
         .alu_m => memAddrUse(o).with(.{
             .read = cm.gprCodeBit(o.d & 31),
             .write = if (o.d >> 5 == 7) 0 else cm.gprCodeBit(o.d & 31),
@@ -1974,22 +1992,25 @@ pub fn barrier(e: *const Emit, op: Op) bool {
 /// through the checked host address).
 const inline_kinds = [_]H{
     // alu.zig
-    .nop,       .mov_rr,  .mov_ri,   .movzx_rr, .movsx_rr,   .alu_rr,    .alu_ri,
-    .test_rr,   .test_ri, .shift_ri, .shift_rc, .imul_rr,    .imul_ri,   .mul_r,
-    .neg_not_r, .inc_dec_r, .cmov_rr, .setcc_r, .shd_r,      .bscan_r,   .bit_r,
+    .nop,       .mov_rr,    .mov_ri,   .movzx_rr, .movsx_rr, .alu_rr,  .alu_ri,
+    .test_rr,   .test_ri,   .shift_ri, .shift_rc, .imul_rr,  .imul_ri, .mul_r,
+    .neg_not_r, .inc_dec_r, .cmov_rr,  .setcc_r,  .shd_r,    .bscan_r, .bit_r,
     // branch.zig
-    .jcc_exit,  .jcc_side, .jmp_f,   .call_f,   .ret_op,     .jmp_r,     .call_r,
-    .jmp_m,     .call_m,  .goto,
+    .jcc_exit,  .jcc_side,  .jmp_f,    .call_f,   .ret_op,   .jmp_r,   .call_r,
+    .jmp_m,     .call_m,    .goto,
     // mem.zig
-    .lea_m,     .load_u,  .load_s,   .store_r,  .store_i,    .push_r,    .push_m,
-    .pop_r,     .load_v,  .store_v,  .alu_m,    .alu_mem,    .unary_m,   .imul_m,
-    .mul_m,     .atomic,  .cmov_m,   .setcc_m,  .mulx_m,     .bscan_m,   .bit_m,
+        .lea_m,    .load_u,   .load_s,  .store_r,
+    .store_i,   .push_r,    .push_m,   .pop_r,    .load_v,   .store_v, .alu_m,
+    .alu_mem,   .unary_m,   .imul_m,   .mul_m,    .atomic,   .cmov_m,  .setcc_m,
+    .mulx_m,    .bscan_m,   .bit_m,
     // vec.zig
     // (jitVecH only looks entries up; LDMXCSR is inline)
-    .vec_op,    .vec_m,   .vec_x,    .fma,      .mmx,        .vec_f,     .vec_h,
+       .vec_op,   .vec_m,    .vec_x,   .fma,
+    .mmx,       .vec_f,     .vec_h,
     // intx.zig (jitDiv128 takes values only)
-    .muldiv_r,  .muldiv_m, .shift_m, .rc_r,     .sign_fill,  .bt_r,      .bt_m,
-    .push_i,    .leave,   .movbe_m,  .xchg_rr,  .flag_op,
+       .muldiv_r, .muldiv_m, .shift_m, .rc_r,
+    .sign_fill, .bt_r,      .bt_m,     .push_i,   .leave,    .movbe_m, .xchg_rr,
+    .flag_op,
 };
 
 const inline_kind: [@typeInfo(H).@"enum".fields.len]bool = blk: {

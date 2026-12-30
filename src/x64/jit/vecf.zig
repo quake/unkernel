@@ -123,13 +123,19 @@ const w_ex = cm.l_w + 7;
 const mask_6flags: u64 = ~(state.CF | state.PF | state.AF | state.ZF | state.SF | state.OF);
 
 pub fn usage(o: Op) Use {
+    const k = of.kind(o);
+    const is_vex = (o.sz & 0x80) != 0;
+    const is_256 = (o.sz & 0x40) != 0;
     const s1: u8 = o.e >> 4;
     const s2: u8 = o.e & 0xf;
-    return switch (of.kind(o)) {
+    var u: Use = switch (k) {
         .cvt2si, .movmsk => .{ .write = cm.xbit(o.d), .vread = cm.vbit(s2) },
         .comi, .ptest => .{ .vread = cm.vbit(s1) | cm.vbit(s2), .flags_read = true, .flags_write = true },
         else => .{ .vread = cm.vbit(s1) | cm.vbit(s2), .vwrite = cm.vbit(o.d) },
     };
+    if (is_256 or k == .halves or k == .perm4x64 or k == .permd) u.vhi_read = u.vread;
+    if (is_vex or is_256) u.vhi_write = u.vwrite;
+    return u;
 }
 
 inline fn lo(n: u8) u32 {

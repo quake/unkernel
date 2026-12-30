@@ -60,8 +60,8 @@ fn runRef(m: *Machine, budget: u64) u32 {
 fn expectSame(a: *const Machine, b: *const Machine, ev_a: u32, ev_b: u32) !void {
     if (ev_a != ev_b or a.cpu.ev.access != b.cpu.ev.access or a.cpu.ev.addr != b.cpu.ev.addr or a.cpu.icount != b.cpu.icount) {
         std.debug.print("event mismatch: tier=({},{},{x},ic={}) ref=({},{},{x},ic={}) rip=({x},{x})\n", .{
-            ev_a, a.cpu.ev.access, a.cpu.ev.addr, a.cpu.icount,
-            ev_b, b.cpu.ev.access, b.cpu.ev.addr, b.cpu.icount,
+            ev_a,       a.cpu.ev.access, a.cpu.ev.addr, a.cpu.icount,
+            ev_b,       b.cpu.ev.access, b.cpu.ev.addr, b.cpu.icount,
             a.regs.rip, b.regs.rip,
         });
         return error.TestUnexpectedResult;
@@ -775,18 +775,20 @@ test "x64 jit vec: inline FMA3 loops match reference across packed, alt, scalar 
         // vfnmadd213ps ymm2, ymm3, ymm4
         0xc4, 0xe2, 0x65, 0xac, 0xd4,
         // vfmaddsub231pd ymm5, ymm6, ymm7
-        0xc4, 0xe2, 0xcd, 0xb6, 0xef,
+        0xc4,
+        0xe2, 0xcd, 0xb6, 0xef,
         // vfmsubadd231ps ymm8, ymm9, ymm10
-        0xc4, 0x42, 0x35, 0xb7, 0xc2,
+        0xc4, 0x42,
+        0x35, 0xb7, 0xc2,
         // vfmadd231sd xmm11, xmm12, [rbx+rcx*8]
-        0xc4, 0x62, 0x99, 0xb9, 0x1c, 0xcb,
+        0xc4, 0x62, 0x99,
+        0xb9, 0x1c, 0xcb,
         // vfmsub132ss xmm13, xmm14, xmm15
-        0xc4, 0x42, 0x09, 0x9b, 0xef,
+        0xc4, 0x42, 0x09,
+        0x9b, 0xef,
         // add rcx, 4; cmp rcx, rdi; jb loop; int3
         0x48, 0x83, 0xc1, 0x04,
-        0x48, 0x39, 0xf9,
-        0x72, 0xd7,
-        0xcc,
+        0x48, 0x39, 0xf9, 0x72, 0xd7, 0xcc,
     };
     for ([_]u32{ 0x1fa0, 0x1f80 }) |mxcsr| {
         var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
@@ -827,5 +829,105 @@ test "x64 jit vec: inline FMA3 loops match reference across packed, alt, scalar 
         const b = runRef(&ms[1], 20000);
         try expectSame(&ms[0], &ms[1], a, b);
         try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+    }
+}
+
+test "x64 jit vec: vhi split, direct-store vzeroupper/vzeroall and entry kills" {
+    defer freePool();
+    // 1. Legacy SSE does not mark vhi_read or vhi_write, and preserves upper 128 bits.
+    const o_sse_add = decodeBytes(&.{ 0x66, 0x0f, 0xfe, 0xc1 }, false).?; // paddd xmm0, xmm1
+    const u_sse = xemit.usage(o_sse_add);
+    try t.expectEqual(@as(u16, 0), u_sse.vhi_read);
+    try t.expectEqual(@as(u16, 0), u_sse.vhi_write);
+    const o_vzeroupper = decodeBytes(&.{ 0xc5, 0xf8, 0x77 }, false).?; // vzeroupper
+    const u_vzu = xemit.usage(o_vzeroupper);
+    try t.expectEqual(@as(u16, 0), u_vzu.vwrite);
+    try t.expectEqual(@as(u16, 0), u_vzu.vhi_write);
+
+    // 2. Legacy SSE + EntryKills (xor eax, eax; pxor xmm0, xmm0; paddd xmm0, xmm1)
+    //    preserves non-zero vhi on xmm0/xmm1 and matches reference.
+    {
+        const code = [_]u8{
+            0x31, 0xc0, // xor eax, eax (entry kill)
+            0x66, 0x0f, 0xef, 0xc0, // pxor xmm0, xmm0 (entry kill vlo only)
+            0x66, 0x0f, 0xfe, 0xc1, // paddd xmm0, xmm1
+            0xcc,
+        };
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &code);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RAX] = 0xdead_beef_cafe_babe;
+            m.regs.ymm[0] = .{ 1, 2, 0xaaaa_bbbb_cccc_dddd, 0x1111_2222_3333_4444 };
+            m.regs.ymm[1] = .{ 3, 4, 0x5555_6666_7777_8888, 0x9999_aaaa_bbbb_cccc };
+        }
+        const a = run(&ms[0], 64);
+        const b = runRef(&ms[1], 64);
+        try expectSame(&ms[0], &ms[1], a, b);
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        try t.expectEqual(@as(u64, 0xaaaa_bbbb_cccc_dddd), ms[0].regs.ymm[0][2]);
+        try t.expectEqual(@as(u64, 0x1111_2222_3333_4444), ms[0].regs.ymm[0][3]);
+    }
+
+    // 3. vzeroupper with a vhi_read-only register (vmovdqu [rdi], ymm0; vzeroupper)
+    //    and uncached ymm1..ymm15: zeroes ALL 16 vhi while keeping all 16 vlo.
+    {
+        const code = [_]u8{
+            0xc5, 0xfe, 0x7f, 0x07, // vmovdqu [rdi], ymm0 (vhi_read = bit 0, vhi_write = 0)
+            0xc5, 0xf8, 0x77, // vzeroupper
+            0xcc,
+        };
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            _ = m.mapPage(0x20000, PTE_R | PTE_W);
+            m.code(0x10000, &code);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RDI] = 0x20000;
+            for (0..16) |r| {
+                const val = @as(u64, r + 1) * 0x0101_0101_0101_0101;
+                m.regs.ymm[r] = .{ val, val + 1, val + 2, val + 3 };
+            }
+        }
+        const a = run(&ms[0], 64);
+        const b = runRef(&ms[1], 64);
+        try expectSame(&ms[0], &ms[1], a, b);
+        try t.expectEqual(@as(u32, kw.KW_EV_BREAKPOINT), a);
+        for (0..16) |r| {
+            try t.expectEqual(@as(u64, 0), ms[0].regs.ymm[r][2]);
+            try t.expectEqual(@as(u64, 0), ms[0].regs.ymm[r][3]);
+            try t.expect(ms[0].regs.ymm[r][0] != 0);
+        }
+    }
+
+    // 4. Entry kill followed by a faulting load must preserve non-killed registers
+    //    and commit the killed register written before the fault.
+    {
+        const code = [_]u8{
+            0x31, 0xc0, // xor eax, eax (entry kill)
+            0x48, 0x8d, 0x53, 0x08, // lea rdx, [rbx + 8] (entry kill)
+            0x48, 0x8b, 0x09, // mov rcx, [rcx] (faults on unmapped 0x90000; rcx NOT killed)
+            0x48, 0xc7, 0xc6, 0x2a, 0x00, 0x00, 0x00, // mov rsi, 42 (after fault -> NOT killed)
+            0xcc,
+        };
+        var ms: [2]Machine = .{ try Machine.init(t.allocator, false), try Machine.init(t.allocator, false) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.code(0x10000, &code);
+            m.regs.rip = 0x10000;
+            m.regs.gpr[state.RAX] = 0x1234;
+            m.regs.gpr[state.RBX] = 0x100;
+            m.regs.gpr[state.RCX] = 0x90000;
+            m.regs.gpr[state.RDX] = 0x5678;
+            m.regs.gpr[state.RSI] = 0x9999;
+        }
+        const a = run(&ms[0], 64);
+        const b = runRef(&ms[1], 64);
+        try expectSame(&ms[0], &ms[1], a, b);
+        try t.expectEqual(@as(u32, kw.KW_EV_FAULT), a);
+        try t.expectEqual(@as(u64, 0), ms[0].regs.gpr[state.RAX]);
+        try t.expectEqual(@as(u64, 0x108), ms[0].regs.gpr[state.RDX]);
+        try t.expectEqual(@as(u64, 0x9999), ms[0].regs.gpr[state.RSI]);
     }
 }

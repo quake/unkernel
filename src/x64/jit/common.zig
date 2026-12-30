@@ -183,13 +183,15 @@ pub fn xAddr(e: *Emit) void {
     }
 }
 
-pub fn loadV(e: *Emit, n: u8) void {
+pub fn loadVlo(e: *Emit, n: u8) void {
     xAddr(e);
     e.vop(S.v128_load);
     e.uleb(4);
     e.uleb(vloOff(n));
     e.set(vloLoc(n));
+}
 
+pub fn loadVhi(e: *Emit, n: u8) void {
     xAddr(e);
     e.vop(S.v128_load);
     e.uleb(4);
@@ -197,18 +199,30 @@ pub fn loadV(e: *Emit, n: u8) void {
     e.set(vhiLoc(n));
 }
 
-pub fn storeV(e: *Emit, n: u8) void {
+pub fn loadV(e: *Emit, n: u8) void {
+    loadVlo(e, n);
+    loadVhi(e, n);
+}
+
+pub fn storeVlo(e: *Emit, n: u8) void {
     xAddr(e);
     e.get(vloLoc(n));
     e.vop(S.v128_store);
     e.uleb(4);
     e.uleb(vloOff(n));
+}
 
+pub fn storeVhi(e: *Emit, n: u8) void {
     xAddr(e);
     e.get(vhiLoc(n));
     e.vop(S.v128_store);
     e.uleb(4);
     e.uleb(vhiOff(n));
+}
+
+pub fn storeV(e: *Emit, n: u8) void {
+    storeVlo(e, n);
+    storeVhi(e, n);
 }
 
 pub const S = struct {

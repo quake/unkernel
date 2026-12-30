@@ -52,6 +52,12 @@ pub fn usage(o: Op) Use {
         .gather => .{ .vread = cm.vbit(d) | cm.vbit(f.vvvv) | cm.vbit(oh.vidx(o)), .vwrite = cm.vbit(d) | cm.vbit(f.vvvv) },
         .ldmxcsr, .stmxcsr => .{},
     };
+    if (f.l != 0 or f.k == .gather) {
+        u.vhi_read = u.vread;
+        u.vhi_write = u.vwrite;
+    } else if (f.vex) {
+        u.vhi_write = u.vwrite;
+    }
     if (f.mem) u.add(jit.mem.memAddrUse(o).with(.{ .flags_read = true }));
     return u;
 }
@@ -361,7 +367,9 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     const u = usage(o);
     // The call works on the registers in memory.
     for (0..16) |n| {
-        if ((u.vread | u.vwrite) & cm.vbit(@intCast(n)) != 0) cm.storeV(e, @intCast(n));
+        const bit = cm.vbit(@intCast(n));
+        if ((u.vread | u.vwrite) & bit != 0) cm.storeVlo(e, @intCast(n));
+        if ((u.vhi_read | u.vhi_write) & bit != 0) cm.storeVhi(e, @intCast(n));
     }
     if (f.k == .gather) {
         const base: u8 = o.e & 0x1f;
@@ -403,7 +411,9 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
     e.handBack(at.k, at.pc);
     e.close();
     for (0..16) |n| {
-        if (u.vwrite & cm.vbit(@intCast(n)) != 0) cm.loadV(e, @intCast(n));
+        const bit = cm.vbit(@intCast(n));
+        if (u.vwrite & bit != 0) cm.loadVlo(e, @intCast(n));
+        if (u.vhi_write & bit != 0) cm.loadVhi(e, @intCast(n));
     }
     if (u.write & cm.xbit(state.RCX) != 0) loadGpr(e, state.RCX);
     if (u.flags_write) {
