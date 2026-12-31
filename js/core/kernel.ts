@@ -413,6 +413,8 @@ export class Kernel {
 	jit: JitHost;
 	netRx: Uint8Array[];
 	#netRxHead = 0;
+	#irqWatchActive = false;
+	#irqWatchDone: (() => void) | null = null;
 	#memBuf: ArrayBufferLike | null = null;
 	#u8Cache!: Uint8Array;
 	#dvCache!: DataView;
@@ -596,6 +598,10 @@ export class Kernel {
 			this.virtio.add(model);
 		}
 		void this.exited.then(() => {
+			this.#irqWatchDone = null;
+			if (this.#irqWatchActive && this.irqAddr !== undefined && this.memory) {
+				try { Atomics.notify(this.i32(), this.irqAddr >> 2); } catch {}
+			}
 			this.vsock.close();
 			this.shm.close();
 			for (const c of this.secondaries) c.terminate();
@@ -642,16 +648,39 @@ export class Kernel {
 		}
 	}
 
+	/** Clear the callback registered by watchIrqWord() once the idle wait settles. */
+	clearIrqWatch(): void {
+		this.#irqWatchDone = null;
+	}
+
 	/**
 	 * With other CPUs running, an idle wait also ends when wasm_host_irqs
-	 * changes from 0 (an IPI: the sender notifies). Calls `done` once that
-	 * happens, at once if it already did, or after `timeoutMs`.
+	 * changes from 0 (an IPI: the sender notifies). Keeps at most one
+	 * Atomics.waitAsync waiter armed on wasm_host_irqs so host-woken idles
+	 * never accumulate stale waiters or trigger thundering-herd IPI wakes.
 	 */
-	watchIrqWord(done: () => void, timeoutMs: number): void {
+	watchIrqWord(done: () => void, _timeoutMs?: number): void {
 		if (!this.secondaries.length || this.irqAddr === undefined) return;
-		const r = Atomics.waitAsync(this.i32(), this.irqAddr >> 2, 0, timeoutMs);
-		if (r.async) void r.value.then(done);
-		else if (r.value === "not-equal") queueMicrotask(done);
+		const i32 = this.i32(), idx = this.irqAddr >> 2;
+		if (Atomics.load(i32, idx) !== 0) {
+			queueMicrotask(done);
+			return;
+		}
+		this.#irqWatchDone = done;
+		if (this.#irqWatchActive) return;
+		const r = Atomics.waitAsync(i32, idx, 0);
+		if (r.async) {
+			this.#irqWatchActive = true;
+			void r.value.then(() => {
+				this.#irqWatchActive = false;
+				const cb = this.#irqWatchDone;
+				this.#irqWatchDone = null;
+				if (!this.result) (cb ?? this.idleWake)?.();
+			});
+		} else if (r.value === "not-equal") {
+			this.#irqWatchDone = null;
+			queueMicrotask(done);
+		}
 	}
 
 	/** JIT counters per CPU (CPU 0 first; the others as their hosts last mirrored them). */

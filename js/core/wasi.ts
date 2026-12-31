@@ -108,20 +108,19 @@ function realtimeNs(): bigint {
  * SharedArrayBuffer or waitAsync is missing (a page that is not cross-origin
  * isolated): those wake late.
  */
-let shortWaitWord: Int32Array | null | undefined;
+let canWaitAsync: boolean | undefined;
 const SHORT_WAIT_MS = 4;
 
-function shortWait(done: () => void, ms: number): void {
-	if (shortWaitWord === undefined) {
+function makeShortWaitWord(): Int32Array | null {
+	if (canWaitAsync === undefined) {
 		try {
-			shortWaitWord = typeof Atomics.waitAsync === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+			canWaitAsync = typeof Atomics.waitAsync === "function" && typeof SharedArrayBuffer === "function";
 		} catch {
-			shortWaitWord = null;
+			canWaitAsync = false;
 		}
 	}
-	if (!shortWaitWord) return;
-	const r = Atomics.waitAsync(shortWaitWord, 0, 0, ms);
-	if (r.async) void r.value.then(done);
+	if (!canWaitAsync) return null;
+	try { return new Int32Array(new SharedArrayBuffer(4)); } catch { return null; }
 }
 
 type RefPort = MessagePort & { ref?: () => void; unref?: () => void };
@@ -190,6 +189,7 @@ export class WasiHost {
 	 * restored snapshot continues from the value it was saved at.
 	 */
 	monoOffset = 0;
+	#shortWaitWord: Int32Array | null | undefined;
 
 	/**
 	 * @param k  console input/output, idle wake-ups, exit
@@ -269,6 +269,29 @@ export class WasiHost {
 			}
 		}
 		return n;
+	}
+
+	armShortWait(done: () => void, ms: number): (() => void) | null {
+		if (this.#shortWaitWord === undefined) this.#shortWaitWord = makeShortWaitWord();
+		const word = this.#shortWaitWord;
+		if (!word) return null;
+		const r = Atomics.waitAsync(word, 0, 0, ms);
+		if (!r.async) return null;
+		let live = true;
+		void r.value.then(() => { live = false; done(); });
+		return () => { if (live) { live = false; Atomics.notify(word, 0); } };
+	}
+
+	writeOneEvent(out: number, idx: number, userdata: bigint, type: number, error: number, nbytes: bigint): void {
+		const dv = this.dv();
+		const b = out + 32 * idx;
+		dv.setBigUint64(b, userdata, true);
+		dv.setUint16(b + 8, error, true);
+		dv.setUint8(b + 10, type);
+		dv.setUint8(b + 11, 0);
+		dv.setUint32(b + 12, 0, true);
+		dv.setBigUint64(b + 16, nbytes, true);
+		dv.setBigUint64(b + 24, 0n, true);
 	}
 
 	/** The poll_oneoff subscriptions at `inp`. */
@@ -497,6 +520,84 @@ export class WasiHost {
 			poll_oneoff: new WebAssembly.Suspending((inp: number, out: number, nsubs: number, nevents: number) => {
 				if (k.result) return stackDropped();
 				if (!nsubs) return ERRNO.INVAL;
+				// Fast path for the Linux idle loop's 1-2 subscriptions (stdin read + optional clock):
+				// avoids allocating Subscription[] / PollEvent[] objects on every idle cycle.
+				if (nsubs <= 2) {
+					const dv = w.dv();
+					let hasStdin = false, stdinUd = 0n;
+					let hasClk = false, clkUd = 0n, clkId = 0, clkDeadline = 0n;
+					let clkFirst = false;
+					let fast = true;
+					for (let i = 0; i < nsubs; i++) {
+						const b = inp + 48 * i;
+						const tag = dv.getUint8(b + 8);
+						if (tag === EVENTTYPE_CLOCK && !hasClk) {
+							hasClk = true;
+							if (i === 0) clkFirst = true;
+							clkUd = dv.getBigUint64(b, true);
+							clkId = dv.getUint32(b + 16, true);
+							const timeout = dv.getBigUint64(b + 24, true);
+							const abs = dv.getUint16(b + 40, true) & SUBCLOCK_ABSTIME;
+							clkDeadline = abs ? timeout : w.clockNs(clkId) + timeout;
+						} else if (tag === EVENTTYPE_FD_READ && !hasStdin && dv.getUint32(b + 16, true) === 0 && w.fds.get(0)?.type === "stdin") {
+							hasStdin = true;
+							stdinUd = dv.getBigUint64(b, true);
+						} else {
+							fast = false;
+							break;
+						}
+					}
+					if (fast) {
+						const emitReady = () => {
+							let n = 0;
+							if (clkFirst) {
+								if (hasClk && w.clockNs(clkId) >= clkDeadline)
+									w.writeOneEvent(out, n++, clkUd, EVENTTYPE_CLOCK, 0, 0n);
+								if (hasStdin) {
+									const q = w.stdinQueued();
+									if (q) w.writeOneEvent(out, n++, stdinUd, EVENTTYPE_FD_READ, 0, BigInt(q));
+								}
+							} else {
+								if (hasStdin) {
+									const q = w.stdinQueued();
+									if (q) w.writeOneEvent(out, n++, stdinUd, EVENTTYPE_FD_READ, 0, BigInt(q));
+								}
+								if (hasClk && w.clockNs(clkId) >= clkDeadline)
+									w.writeOneEvent(out, n++, clkUd, EVENTTYPE_CLOCK, 0, 0n);
+							}
+							w.dv().setUint32(nevents, n, true);
+							return n;
+						};
+						if (emitReady() > 0) return ERRNO.SUCCESS;
+						if (k.poller?.idle()) {
+							emitReady();
+							return ERRNO.SUCCESS;
+						}
+						k.stats.idles++;
+						const wait = hasClk ? Number(clkDeadline - w.clockNs(clkId)) / 1e6 : Infinity;
+						return new Promise<number>((resolve, reject) => {
+							let timer: ReturnType<typeof setTimeout> | null = null;
+							let cancelShort: (() => void) | null = null;
+							let settled = false;
+							const done = () => {
+								if (settled) return;
+								settled = true;
+								if (timer !== null) clearTimeout(timer);
+								if (cancelShort !== null) cancelShort();
+								k.idleWake = null;
+								k.clearIrqWatch();
+								k.poller?.awake();
+								if (k.result) return reject(STACK_DROPPED);
+								emitReady();
+								resolve(ERRNO.SUCCESS);
+							};
+							k.idleWake = done;
+							if (wait !== Infinity) timer = setTimeout(done, Math.max(0, wait));
+							if (wait >= 1 && wait < SHORT_WAIT_MS) cancelShort = w.armShortWait(done, wait);
+							k.watchIrqWord(done);
+						});
+					}
+				}
 				const subs = w.subscriptions(inp, nsubs);
 				const now = w.ready(subs);
 				if (now.length) {
@@ -514,12 +615,15 @@ export class WasiHost {
 					if (s.tag === EVENTTYPE_CLOCK) wait = Math.min(wait, Number(s.deadline! - w.clockNs(s.clock!)) / 1e6);
 				return new Promise<number>((resolve, reject) => {
 					let timer: ReturnType<typeof setTimeout> | null = null;
+					let cancelShort: (() => void) | null = null;
 					let settled = false;
 					const done = () => {
 						if (settled) return;
 						settled = true;
 						if (timer !== null) clearTimeout(timer);
+						if (cancelShort !== null) cancelShort();
 						k.idleWake = null;
+						k.clearIrqWatch();
 						k.poller?.awake();
 						if (k.result) return reject(STACK_DROPPED); // stopped while idle: unwind, never run again
 						w.writeEvents(out, nevents, w.ready(subs));
@@ -527,9 +631,9 @@ export class WasiHost {
 					};
 					k.idleWake = done;
 					if (wait !== Infinity) timer = setTimeout(done, Math.max(0, wait));
-					if (wait >= 1 && wait < SHORT_WAIT_MS) shortWait(done, wait);
+					if (wait >= 1 && wait < SHORT_WAIT_MS) cancelShort = w.armShortWait(done, wait);
 					// SMP: an IPI from another CPU (a change of wasm_host_irqs).
-					k.watchIrqWord(done, wait === Infinity ? 60000 : Math.max(0, wait));
+					k.watchIrqWord(done);
 				});
 			}),
 			// (JSPI) Let the event loop run while user code is busy.

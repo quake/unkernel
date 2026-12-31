@@ -7,7 +7,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { FOURCC_XRGB8888, type DisplayMode } from "../js/core/display.ts";
-import type { Kernel } from "../js/core/kernel.ts";
+import { Kernel } from "../js/core/kernel.ts";
+import { WasiHost } from "../js/core/wasi.ts";
 import { FrameClient } from "../js/core/worker-devices.ts";
 import { newSharedControl, SharedOwner, SharedServer } from "../js/core/worker-shared.ts";
 import type { FromWorker, ToWorker } from "../js/core/worker-protocol.ts";
@@ -153,4 +154,120 @@ test("readFrame() gives null when no display is open, it closed meanwhile, or th
 	exited.deliver(); // asked again, through shared memory
 	exited.client.close();
 	assert.equal(await settled(c), null);
+});
+
+test("Kernel.watchIrqWord keeps a single Atomics.waitAsync waiter across host-woken idles, handles IPIs and releases on exit", async () => {
+	const mod = new WebAssembly.Module(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]));
+	const k = new Kernel({ module: mod, write: () => {}, log: () => {} });
+	k.memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+	k.sharedMemory = true;
+	k.irqAddr = 64;
+	k.secondaries.push({ terminate() {} } as never);
+	const i32 = k.i32();
+	const idx = 64 >> 2;
+
+	// 1. Repeated host-woken idles must NOT stack Atomics.waitAsync waiters on wasm_host_irqs.
+	for (let i = 0; i < 200; i++) {
+		let fired = false;
+		const done = () => { fired = true; k.idleWake = null; k.clearIrqWatch(); };
+		k.idleWake = done;
+		k.watchIrqWord(done);
+		k.wake();
+		assert.equal(fired, true);
+	}
+
+	// 2. An IPI (Atomics.notify) wakes exactly 1 waiter and delivers the active idle callback.
+	let woken = 0;
+	const wait1 = new Promise<void>((resolve) => {
+		const done = () => { woken++; k.idleWake = null; k.clearIrqWatch(); resolve(); };
+		k.idleWake = done;
+		k.watchIrqWord(done);
+	});
+	Atomics.store(i32, idx, 1);
+	assert.equal(Atomics.notify(i32, idx), 1, "exactly one waiter should be armed");
+	await wait1;
+	assert.equal(woken, 1);
+
+	// 3. When wasm_host_irqs is already non-zero, watchIrqWord wakes immediately via microtask.
+	let immediate = false;
+	const waitImm = new Promise<void>((resolve) => {
+		k.watchIrqWord(() => { immediate = true; resolve(); });
+	});
+	await waitImm;
+	assert.equal(immediate, true);
+
+	// 4. Clearing the IRQ word and waiting again re-arms a fresh single waiter, which exit() notifies and releases.
+	Atomics.store(i32, idx, 0);
+	k.watchIrqWord(() => {});
+	k.exit({ code: 0, reason: "test done", kind: "stopped" });
+	await k.exited;
+	assert.equal(Atomics.notify(i32, idx), 0, "exit() should have woken and released the armed waiter");
+});
+
+test("WasiHost.poll_oneoff fast path preserves event order, cancels shortWait on early wake, and wakes on SMP IPI", async () => {
+	const mod = new WebAssembly.Module(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]));
+	const k = new Kernel({ module: mod, write: () => {}, log: () => {} });
+	k.memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+	k.sharedMemory = true;
+	k.irqAddr = 64;
+	k.secondaries.push({ terminate() {} } as never);
+	const w = new WasiHost(k, { args: [], files: {} });
+	const poll = (w.imports() as unknown as {
+		poll_oneoff: { (inp: number, out: number, nsubs: number, nevents: number): number | Promise<number> };
+	}).poll_oneoff;
+	// Call the underlying JS function wrapped in WebAssembly.Suspending via a tiny Wasm wrapper.
+	const dv = w.dv();
+	const writeSub = (slot: number, userdata: bigint, tag: number, fdOrClock: number, timeout = 0n) => {
+		const b = 128 + slot * 48;
+		for (let i = 0; i < 48; i++) k.u8()[b + i] = 0;
+		dv.setBigUint64(b, userdata, true);
+		dv.setUint8(b + 8, tag);
+		dv.setUint32(b + 16, fdOrClock, true);
+		if (tag === 0) dv.setBigUint64(b + 24, timeout, true);
+	};
+
+	// Build a minimal Wasm module importing poll_oneoff so WebAssembly.Suspending can run via WebAssembly.promising.
+	const str = (s: string) => [s.length, ...Buffer.from(s)];
+	const sec = (id: number, body: number[]) => [id, body.length, ...body];
+	const wasm = new WebAssembly.Module(Uint8Array.from([
+		0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+		...sec(1, [1, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]),
+		...sec(2, [1, ...str("wasi_snapshot_preview1"), ...str("poll_oneoff"), 0x00, 0]),
+		...sec(7, [1, ...str("call"), 0x00, 0]),
+	]));
+	const inst = new WebAssembly.Instance(wasm, { wasi_snapshot_preview1: { poll_oneoff: poll } });
+	const callPoll = (WebAssembly as unknown as { promising(fn: unknown): (i: number, o: number, n: number, ne: number) => Promise<number> }).promising(inst.exports.call);
+
+	// 1. Both [clock(0ns), stdin] ready: event 0 must be clock (userdata 11), event 1 stdin (userdata 22).
+	k.sendInput(new Uint8Array([65, 66]));
+	writeSub(0, 11n, 0, 1, 0n); // EVENTTYPE_CLOCK monotonic, 0ns
+	writeSub(1, 22n, 1, 0);     // EVENTTYPE_FD_READ stdin
+	assert.equal(await callPoll(128, 512, 2, 1024), 0);
+	assert.equal(dv.getUint32(1024, true), 2);
+	assert.equal(dv.getBigUint64(512, true), 11n);
+	assert.equal(dv.getUint8(512 + 10), 0);
+	assert.equal(dv.getBigUint64(544, true), 22n);
+	assert.equal(dv.getUint8(544 + 10), 1);
+	assert.equal(dv.getBigUint64(544 + 16, true), 2n);
+
+	// Drain stdin and clear the console IRQ bit (as Linux's IRQ handler does before idling).
+	w.readStdin(2048, 2);
+	Atomics.store(k.i32(), 64 >> 2, 0);
+	writeSub(0, 33n, 1, 0);
+	writeSub(1, 44n, 0, 1, 2_000_000n); // 2 ms -> arms shortWait
+	const pEarly = callPoll(128, 512, 2, 1024);
+	queueMicrotask(() => k.wake());
+	assert.equal(await pEarly, 0);
+	assert.equal(dv.getUint32(1024, true), 0);
+
+	// 2. [stdin, clock(60s)] wakes promptly on SMP IPI (Atomics.notify on wasm_host_irqs).
+	writeSub(0, 55n, 1, 0);
+	writeSub(1, 66n, 0, 1, 60_000_000_000n);
+	const pIpi = callPoll(128, 512, 2, 1024);
+	Atomics.store(k.i32(), 64 >> 2, 1);
+	assert.equal(Atomics.notify(k.i32(), 64 >> 2), 1);
+	assert.equal(await pIpi, 0);
+
+	k.exit({ code: 0, reason: "test done", kind: "stopped" });
+	await k.exited;
 });
